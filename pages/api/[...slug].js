@@ -12,6 +12,7 @@ import {
   getSheetsClientForTenant,
   ensureRequiredTabs,
   initializeTenantSpreadsheet,
+  SCOPES,
 } from '../../lib/google';
 
 const NAMA_BULAN_ID = [
@@ -115,13 +116,7 @@ export default async function handler(req, res) {
         access_type: 'offline',
         prompt: 'consent',
         include_granted_scopes: true,
-        scope: [
-          'openid',
-          'https://www.googleapis.com/auth/userinfo.email',
-          'https://www.googleapis.com/auth/userinfo.profile',
-          'https://www.googleapis.com/auth/spreadsheets',
-          'https://www.googleapis.com/auth/drive.file',
-        ],
+        scope: SCOPES,
       });
       return res.redirect(url);
     }
