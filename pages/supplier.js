@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import Head from 'next/head';
+import KartuQR from '../components/KartuQR';
 
 export default function SupplierDashboard() {
   const [data, setData] = useState(null);
@@ -71,6 +72,18 @@ export default function SupplierDashboard() {
               <h2 className="text-3xl font-extrabold text-emerald-700 mt-1">
                 {formatRp(data?.total_bagi_hasil_rp)}
               </h2>
+            </div>
+          </div>
+
+          <div className="bg-white rounded-3xl p-6 shadow-sm border border-gray-100 flex flex-col sm:flex-row gap-5 items-center">
+            {data && <KartuQR kode={data.id_supplier} nama={data.supplier_name} ukuran={200} />}
+            <div className="space-y-2 text-sm text-gray-600">
+              <h3 className="text-base font-extrabold text-slate-900">Kode QR Anda</h3>
+              <p>
+                Tunjukkan kode ini ke pengepul saat menyetor. Pengepul memindainya, lalu berat dari timbangan
+                langsung tercatat atas nama Anda.
+              </p>
+              <p className="text-xs text-gray-400">Bisa diunduh atau dicetak dan ditempel di wadah sampah.</p>
             </div>
           </div>
 

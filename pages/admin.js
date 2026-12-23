@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import Head from 'next/head';
+import KartuQR from '../components/KartuQR';
 
 export default function AdminDashboard() {
   const [activeTab, setActiveTab] = useState('dasbor'); // 'dasbor' | 'iot' | 'setoran' | 'anggota' | 'keuangan'
@@ -40,6 +41,14 @@ export default function AdminDashboard() {
   const [iotSheetId, setIotSheetId] = useState('');
   const [batasKeringTanah, setBatasKeringTanah] = useState(40);
   const [simSensorBerat, setSimSensorBerat] = useState('');
+
+  // State Pengepul, Kode QR Anggota & Timbangan Portabel
+  const [qrTerbuka, setQrTerbuka] = useState(null); // { kode, nama }
+  const [pglNama, setPglNama] = useState('');
+  const [pglHp, setPglHp] = useState('');
+  const [pglPassword, setPglPassword] = useState('');
+  const [timbanganNama, setTimbanganNama] = useState('');
+  const [kunciBaru, setKunciBaru] = useState(null); // { kode, nama, kunci }
 
   const showToastMsg = (message, isError = false) => {
     setToast({ message, isError });
@@ -328,6 +337,60 @@ export default function AdminDashboard() {
       fetchDashboard();
     } else {
       showToastMsg(json.message, true);
+    }
+  };
+
+  const handleSimpanPengepul = async (e) => {
+    e.preventDefault();
+    const res = await fetch('/api/admin/pengepul', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ nama: pglNama, no_hp: pglHp, password: pglPassword }),
+    });
+    const json = await res.json();
+    if (res.ok) {
+      showToastMsg(json.message);
+      setPglNama('');
+      setPglHp('');
+      setPglPassword('');
+      fetchDashboard();
+    } else {
+      showToastMsg(json.message, true);
+    }
+  };
+
+  const mintaKunciTimbangan = async (url, payload) => {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const json = await res.json();
+    if (res.ok) {
+      setKunciBaru({ kode: json.kode, nama: json.nama, kunci: json.kunci });
+      fetchDashboard();
+    } else {
+      showToastMsg(json.message, true);
+    }
+  };
+
+  const handleTambahTimbangan = async (e) => {
+    e.preventDefault();
+    await mintaKunciTimbangan('/api/admin/timbangan', { nama: timbanganNama });
+    setTimbanganNama('');
+  };
+
+  const handleKunciBaru = async (t) => {
+    if (!window.confirm(`Buat kunci baru untuk ${t.nama}? Kunci lama di ESP32 langsung tidak berlaku.`)) return;
+    await mintaKunciTimbangan('/api/admin/timbangan/kunci-baru', { kode: t.kode });
+  };
+
+  const salinKunci = async () => {
+    try {
+      await navigator.clipboard.writeText(kunciBaru?.kunci || '');
+      showToastMsg('Kunci disalin.');
+    } catch (err) {
+      showToastMsg('Tidak bisa menyalin otomatis. Pilih teks kunci lalu salin manual.', true);
     }
   };
 
@@ -1186,6 +1249,59 @@ export default function AdminDashboard() {
                     </div>
                   </div>
                 </div>
+
+                {/* ================= TIMBANGAN PORTABEL (SCAN QR) ================= */}
+                <div className="bg-white rounded-3xl p-6 shadow-sm border border-gray-100 space-y-4">
+                  <div>
+                    <h3 className="text-base font-extrabold text-slate-900">Timbangan Portabel (Scan QR)</h3>
+                    <p className="text-xs text-gray-500 mt-1">
+                      Pengepul memindai QR warga di HP-nya, ESP32 di timbangan tersambung ke hotspot HP itu, lalu
+                      berat tercatat atas ID warga. Setiap timbangan butuh kunci yang ditanam di program ESP32.
+                    </p>
+                  </div>
+                  <form onSubmit={handleTambahTimbangan} className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="text"
+                      placeholder="Nama timbangan, mis. Timbangan Keliling 1"
+                      value={timbanganNama}
+                      onChange={(e) => setTimbanganNama(e.target.value)}
+                      className="flex-1 px-4 py-2.5 rounded-xl border border-gray-300 text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
+                    />
+                    <button
+                      type="submit"
+                      className="px-5 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-bold"
+                    >
+                      Daftarkan Timbangan
+                    </button>
+                  </form>
+                  <ul className="divide-y divide-gray-100 text-sm">
+                    {(data?.timbangan || []).map((t) => (
+                      <li key={t.kode} className="py-3 flex justify-between items-center gap-3">
+                        <div>
+                          <p className="font-bold text-slate-800">{t.nama}</p>
+                          <p className="text-[11px] text-gray-400">
+                            {t.kode} ·{' '}
+                            {t.sesi?.status === 'MENUNGGU'
+                              ? `Menimbang ${t.sesi.nama_supplier} (${t.sesi.nama_pengepul})`
+                              : t.sesi?.status === 'SELESAI'
+                              ? `Terakhir: ${t.sesi.nama_supplier} ${t.sesi.hasil_kg} kg`
+                              : 'Siap'}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleKunciBaru(t)}
+                          className="text-xs font-bold text-slate-700 border border-gray-300 px-3 py-1.5 rounded-xl hover:bg-gray-50"
+                        >
+                          Buat kunci baru
+                        </button>
+                      </li>
+                    ))}
+                    {(data?.timbangan || []).length === 0 && (
+                      <li className="py-2 text-xs text-gray-400">Belum ada timbangan terdaftar.</li>
+                    )}
+                  </ul>
+                </div>
               </section>
             )}
 
@@ -1317,7 +1433,15 @@ export default function AdminDashboard() {
                           {(data?.today_logs || []).map((r, i) => (
                             <tr key={i} className="hover:bg-gray-50">
                               <td className="py-3 px-3 text-xs text-gray-500">{r.tanggal}</td>
-                              <td className="py-3 px-3 font-bold text-slate-800">{r.nama_supplier}</td>
+                              <td className="py-3 px-3 font-bold text-slate-800">
+                                {r.nama_supplier}
+                                {r.sumber && (
+                                  <span className="block text-[11px] font-medium text-gray-400">
+                                    {r.sumber}
+                                    {r.nama_pengepul ? ` · ${r.nama_pengepul}` : ''}
+                                  </span>
+                                )}
+                              </td>
                               <td className="py-3 px-3">
                                 {r.berat_layak_kg} / {r.berat_kg} kg
                               </td>
@@ -1417,13 +1541,92 @@ export default function AdminDashboard() {
                             <div className="w-8 h-8 rounded-full bg-emerald-100 text-emerald-800 font-bold text-xs flex items-center justify-center">
                               {s.nama.charAt(0).toUpperCase()}
                             </div>
-                            <span className="font-bold text-slate-800">{s.nama}</span>
+                            <div>
+                              <span className="block font-bold text-slate-800">{s.nama}</span>
+                              <span className="block text-[11px] font-semibold text-gray-400 tracking-wider">
+                                {s.id || '-'}
+                              </span>
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-medium text-gray-500 bg-gray-100 px-2.5 py-1 rounded-lg">
+                              {s.no_hp}
+                            </span>
+                            {s.id && (
+                              <button
+                                type="button"
+                                onClick={() => setQrTerbuka({ kode: s.id, nama: s.nama })}
+                                className="text-xs font-bold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 px-2.5 py-1 rounded-lg"
+                              >
+                                QR
+                              </button>
+                            )}
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                </div>
+
+                {/* ================= PENGEPUL ================= */}
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                  <div className="lg:col-span-5 bg-white rounded-3xl p-6 shadow-sm border border-gray-100 h-fit">
+                    <h3 className="text-base font-bold text-slate-800 mb-1">Daftarkan Pengepul</h3>
+                    <p className="text-xs text-gray-500 mb-4">
+                      Pengepul masuk lewat tab Pengepul di halaman awal. Ia bisa memindai QR warga dan melihat
+                      riwayat yang ia kumpulkan, tetapi tidak bisa membuka Google Sheet atau mengubah angka.
+                    </p>
+                    <form onSubmit={handleSimpanPengepul} className="space-y-4">
+                      <input
+                        type="text"
+                        required
+                        placeholder="Nama pengepul"
+                        value={pglNama}
+                        onChange={(e) => setPglNama(e.target.value)}
+                        className="w-full px-4 py-2.5 rounded-xl border border-gray-300 text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
+                      />
+                      <input
+                        type="text"
+                        required
+                        placeholder="Nomor HP / WhatsApp"
+                        value={pglHp}
+                        onChange={(e) => setPglHp(e.target.value)}
+                        className="w-full px-4 py-2.5 rounded-xl border border-gray-300 text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
+                      />
+                      <input
+                        type="password"
+                        required
+                        placeholder="Password login pengepul"
+                        value={pglPassword}
+                        onChange={(e) => setPglPassword(e.target.value)}
+                        className="w-full px-4 py-2.5 rounded-xl border border-gray-300 text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
+                      />
+                      <button
+                        type="submit"
+                        className="w-full bg-emerald-700 hover:bg-emerald-800 text-white font-bold py-3.5 rounded-2xl shadow transition text-sm"
+                      >
+                        Tambah Pengepul
+                      </button>
+                    </form>
+                  </div>
+
+                  <div className="lg:col-span-7 bg-white rounded-3xl p-6 shadow-sm border border-gray-100">
+                    <h3 className="text-base font-bold text-slate-800 mb-4">Daftar Pengepul</h3>
+                    <ul className="divide-y divide-gray-100 text-sm">
+                      {(data?.pengepul || []).map((p, i) => (
+                        <li key={i} className="py-3.5 px-2 flex justify-between items-center">
+                          <div>
+                            <span className="block font-bold text-slate-800">{p.nama}</span>
+                            <span className="block text-[11px] font-semibold text-gray-400 tracking-wider">{p.id}</span>
                           </div>
                           <span className="text-xs font-medium text-gray-500 bg-gray-100 px-2.5 py-1 rounded-lg">
-                            {s.no_hp}
+                            {p.aktif ? p.no_hp : 'Nonaktif'}
                           </span>
                         </li>
                       ))}
+                      {(data?.pengepul || []).length === 0 && (
+                        <li className="py-3 px-2 text-xs text-gray-400">Belum ada pengepul.</li>
+                      )}
                     </ul>
                   </div>
                 </div>
@@ -1710,6 +1913,55 @@ export default function AdminDashboard() {
                   </button>
                 </div>
               </form>
+            </div>
+          </div>
+        )}
+
+        {qrTerbuka && (
+          <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+            <div className="bg-white rounded-3xl p-6 w-full max-w-sm space-y-4">
+              <div className="flex justify-between items-center">
+                <h3 className="text-base font-extrabold">QR {qrTerbuka.nama}</h3>
+                <button type="button" onClick={() => setQrTerbuka(null)} className="text-sm font-bold text-gray-500">
+                  Tutup
+                </button>
+              </div>
+              <KartuQR kode={qrTerbuka.kode} nama={qrTerbuka.nama} />
+            </div>
+          </div>
+        )}
+
+        {kunciBaru && (
+          <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+            <div className="bg-white rounded-3xl p-6 w-full max-w-lg space-y-4">
+              <h3 className="text-base font-extrabold">Kunci {kunciBaru.nama}</h3>
+              <p className="text-xs text-gray-600">
+                Tempel kunci ini di program ESP32 (KUNCI_TIMBANGAN). Kunci hanya tampil sekali. Kalau hilang,
+                buat kunci baru, dan kunci lama langsung tidak berlaku. Jangan bagikan kunci ini ke pengepul.
+              </p>
+              <textarea
+                readOnly
+                value={kunciBaru.kunci}
+                rows={5}
+                className="w-full p-3 rounded-xl border border-gray-300 text-[11px] font-mono break-all"
+                onFocus={(e) => e.target.select()}
+              />
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={salinKunci}
+                  className="px-4 py-2.5 rounded-xl border border-gray-300 text-xs font-bold text-slate-700"
+                >
+                  Salin
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setKunciBaru(null)}
+                  className="px-5 py-2.5 rounded-xl bg-emerald-700 text-white text-xs font-extrabold"
+                >
+                  Sudah saya simpan
+                </button>
+              </div>
             </div>
           </div>
         )}

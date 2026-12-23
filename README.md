@@ -54,6 +54,10 @@ Jika Anda nanti punya custom domain sendiri, tinggal mengganti URL redirect ke d
 - Untuk Vercel, pastikan semua secret disimpan di environment variables project, bukan di file lokal.
 - Karena Vercel adalah serverless, data yang disimpan di filesystem lokal bisa bersifat sementara. Untuk produksi yang lebih stabil, pertimbangkan migrasi ke database seperti Supabase, Neon, atau Vercel KV.
 
+## Pengepul, QR anggota, dan timbangan portabel
+
+Lihat [docs/timbangan-hotspot.md](docs/timbangan-hotspot.md) untuk alur scan QR lewat HP pengepul, API untuk ESP32, dan kerangka programnya.
+
 ## Verifikasi build
 
 Saat repo sudah siap, perintah berikut harus sukses:

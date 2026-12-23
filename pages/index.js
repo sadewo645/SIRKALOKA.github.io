@@ -14,14 +14,14 @@ export default function LoginPage() {
     setLoading(true);
     setErrorMsg('');
     try {
-      const res = await fetch('/api/login/supplier', {
+      const res = await fetch(tab === 'pengepul' ? '/api/login/pengepul' : '/api/login/supplier', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          admin_email: adminEmail,
-          supplier_name: supplierName,
-          password,
-        }),
+        body: JSON.stringify(
+          tab === 'pengepul'
+            ? { admin_email: adminEmail, nama: supplierName, password }
+            : { admin_email: adminEmail, supplier_name: supplierName, password }
+        ),
       });
       const data = await res.json();
       if (res.ok && data.status === 'success') {
@@ -70,7 +70,7 @@ export default function LoginPage() {
             </p>
           </div>
 
-          <div className="grid grid-cols-2 border-b border-gray-200 bg-gray-50">
+          <div className="grid grid-cols-3 border-b border-gray-200 bg-gray-50">
             <button
               onClick={() => setTab('admin')}
               className={`py-3.5 text-xs font-bold uppercase tracking-wider transition ${
@@ -90,6 +90,16 @@ export default function LoginPage() {
               }`}
             >
               Masuk sebagai Warga
+            </button>
+            <button
+              onClick={() => setTab('pengepul')}
+              className={`py-3.5 text-xs font-bold uppercase tracking-wider transition ${
+                tab === 'pengepul'
+                  ? 'text-emerald-800 border-b-2 border-emerald-700 bg-white'
+                  : 'text-gray-400 hover:text-gray-600'
+              }`}
+            >
+              Masuk sebagai Pengepul
             </button>
           </div>
 
@@ -145,7 +155,7 @@ export default function LoginPage() {
               </div>
               <div>
                 <label className="block text-xs font-bold text-gray-600 uppercase mb-1">
-                  Nama Anggota / Supplier
+                  {tab === 'pengepul' ? 'Nama Pengepul' : 'Nama Anggota / Supplier'}
                 </label>
                 <input
                   type="text"
@@ -181,7 +191,7 @@ export default function LoginPage() {
                 disabled={loading}
                 className="w-full bg-emerald-700 hover:bg-emerald-800 text-white font-bold py-3.5 rounded-2xl shadow transition text-sm"
               >
-                {loading ? 'Memverifikasi...' : 'Masuk ke Dasbor Warga'}
+                {loading ? 'Memverifikasi...' : tab === 'pengepul' ? 'Masuk ke Dasbor Pengepul' : 'Masuk ke Dasbor Warga'}
               </button>
             </form>
           )}

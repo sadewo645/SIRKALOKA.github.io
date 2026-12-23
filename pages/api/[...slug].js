@@ -23,6 +23,22 @@ const NAMA_BULAN_SINGKAT = [
   'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des',
 ];
 
+import {
+  TAB_PENGEPUL,
+  TAB_TIMBANGAN,
+  BERAT_MAKS_KG,
+  buatKode,
+  rapikanKode,
+  waktuWIB,
+  waktuSetoran,
+  buatKunciTimbangan,
+  bacaKunciTimbangan,
+  pastikanSkemaPengepul,
+  isiIdSupplierKosong,
+  bacaBarisTimbangan,
+  rangeSesi,
+} from '../../lib/pengepul';
+
 function parseDateFlexible(dateStr) {
   if (!dateStr) return null;
   const part = String(dateStr).trim().split(' ')[0];
@@ -42,6 +58,47 @@ function formatNow() {
   const now = new Date();
   const pad = (n) => String(n).padStart(2, '0');
   return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+}
+
+async function bacaDaftarSupplier(sheets, spreadsheetId) {
+  const r = await sheets.spreadsheets.values.get({
+    spreadsheetId,
+    range: 'Data_Supplier!A2:D',
+    valueRenderOption: 'UNFORMATTED_VALUE',
+  });
+  return (r.data.values || [])
+    .filter((x) => x && x[0])
+    .map((x) => ({
+      nama: String(x[0]).trim(),
+      no_hp: x[1] ? String(x[1]).trim() : '-',
+      id: String(x[3] || '').trim(),
+    }));
+}
+
+async function bacaDaftarTimbangan(sheets, spreadsheetId) {
+  const r = await sheets.spreadsheets.values.get({
+    spreadsheetId,
+    range: `${TAB_TIMBANGAN}!A2:L`,
+    valueRenderOption: 'UNFORMATTED_VALUE',
+  });
+  return (r.data.values || [])
+    .map((row, i) => bacaBarisTimbangan(row, i))
+    .filter((t) => t.kode);
+}
+
+// Timbangan mengirim kuncinya di header X-Kunci-Timbangan.
+async function autentikasiTimbangan(req) {
+  const kunci = req.headers['x-kunci-timbangan'] || req.body?.kunci;
+  const info = bacaKunciTimbangan(kunci);
+  if (!info) return { error: [401, 'Kunci timbangan tidak valid.'] };
+  const { sheets, spreadsheetId } = await getSheetsClientForTenant(info);
+  const daftar = await bacaDaftarTimbangan(sheets, spreadsheetId);
+  const timbangan = daftar.find((t) => t.kode === info.kode);
+  if (!timbangan) return { error: [403, 'Timbangan tidak terdaftar.'] };
+  if (!timbangan.aktif || timbangan.versi !== info.versi) {
+    return { error: [403, 'Kunci timbangan sudah diganti atau timbangan dinonaktifkan.'] };
+  }
+  return { info, sheets, spreadsheetId, timbangan };
 }
 
 export default async function handler(req, res) {
@@ -180,6 +237,205 @@ export default async function handler(req, res) {
     }
 
     // =================================================================
+    // 4b. LOGIN PENGEPUL
+    // =================================================================
+    if (routePath === 'login/pengepul' && req.method === 'POST') {
+      const { admin_email, nama, password } = req.body || {};
+      const emailKey = (admin_email || '').trim().toLowerCase();
+      const namaPgl = (nama || '').trim();
+      const pass = (password || '').trim();
+
+      if (!emailKey || !namaPgl || !pass) {
+        return res.status(400).json({ status: 'error', message: 'Semua kolom wajib diisi.' });
+      }
+
+      const db = loadCentralDb();
+      const tenant = db[emailKey];
+      if (!tenant) {
+        return res.status(404).json({
+          status: 'error',
+          message: 'Email Admin belum terdaftar atau sesi server perlu disinkronkan oleh Admin.',
+        });
+      }
+
+      const { sheets, spreadsheetId } = await getSheetsClientForTenant(tenant);
+      let rows = [];
+      try {
+        const pglRes = await sheets.spreadsheets.values.get({
+          spreadsheetId,
+          range: `${TAB_PENGEPUL}!A2:E`,
+          valueRenderOption: 'UNFORMATTED_VALUE',
+        });
+        rows = pglRes.data.values || [];
+      } catch (e) {
+        return res.status(404).json({ status: 'error', message: 'Belum ada pengepul yang didaftarkan Admin.' });
+      }
+
+      const row = rows.find((r) => r && String(r[0] || '').trim().toLowerCase() === namaPgl.toLowerCase());
+      if (!row) {
+        return res.status(404).json({ status: 'error', message: 'Nama Pengepul tidak ditemukan.' });
+      }
+      if (String(row[4] || '').trim().toUpperCase() === 'TIDAK') {
+        return res.status(403).json({ status: 'error', message: 'Akun pengepul ini dinonaktifkan Admin.' });
+      }
+      if (!verifyPassword(pass, String(row[2] || '').trim())) {
+        return res.status(401).json({ status: 'error', message: 'Password salah.' });
+      }
+
+      setSessionCookie(res, {
+        role: 'pengepul',
+        admin_email: emailKey,
+        admin_name: tenant.admin_name,
+        spreadsheet_id: tenant.spreadsheet_id,
+        refresh_token: tenant.refresh_token,
+        access_token: tenant.access_token,
+        pengepul_name: String(row[0]).trim(),
+        pengepul_id: String(row[3] || '').trim(),
+      });
+      return res.json({ status: 'success', redirect: '/pengepul' });
+    }
+
+    // =================================================================
+    // 4c. ENDPOINT TIMBANGAN PORTABEL (ESP32 lewat hotspot HP pengepul)
+    // =================================================================
+    // GET  /api/timbangan/sesi     -> sesi timbang yang dibuka pengepul (hasil scan QR)
+    // POST /api/timbangan/setoran  -> kirim hasil timbang (satu atau banyak dari microSD)
+    if (routePath === 'timbangan/sesi' && req.method === 'GET') {
+      const auth = await autentikasiTimbangan(req);
+      if (auth.error) return res.status(auth.error[0]).json({ status: 'error', message: auth.error[1] });
+      const s = auth.timbangan.sesi;
+      return res.json({
+        status: 'success',
+        waktu_server: waktuWIB(),
+        kode_timbangan: auth.timbangan.kode,
+        sesi:
+          s.status === 'MENUNGGU'
+            ? {
+                id_sesi: s.id,
+                id_supplier: s.id_supplier,
+                nama_supplier: s.nama_supplier,
+                id_pengepul: s.id_pengepul,
+                nama_pengepul: s.nama_pengepul,
+                mulai: s.mulai,
+              }
+            : null,
+      });
+    }
+
+    if (routePath === 'timbangan/setoran' && req.method === 'POST') {
+      const auth = await autentikasiTimbangan(req);
+      if (auth.error) return res.status(auth.error[0]).json({ status: 'error', message: auth.error[1] });
+      const { sheets, spreadsheetId, timbangan } = auth;
+
+      const body = req.body || {};
+      const records = Array.isArray(body.records) ? body.records : [body];
+      if (records.length === 0 || records.length > 50) {
+        return res.status(400).json({ status: 'error', message: 'Kirim 1 sampai 50 data per permintaan.' });
+      }
+
+      const batch = await sheets.spreadsheets.values.batchGet({
+        spreadsheetId,
+        ranges: ['Data_Supplier!A2:D', 'Log_Setoran!K2:K', 'Pengaturan_Sistem!A2:B', `${TAB_PENGEPUL}!A2:E`],
+        valueRenderOption: 'UNFORMATTED_VALUE',
+      });
+      const vr = batch.data.valueRanges || [];
+      const namaSupplier = {};
+      for (const r of vr[0]?.values || []) {
+        if (r && r[0] && r[3]) namaSupplier[String(r[3]).trim()] = String(r[0]).trim();
+      }
+      const sesiTercatat = new Set((vr[1]?.values || []).map((r) => String(r?.[0] || '').trim()).filter(Boolean));
+      let hargaPerKg = 1000;
+      for (const r of vr[2]?.values || []) {
+        if (r && r[0] === 'Harga_Per_Kg') hargaPerKg = safeFloat(r[1], 1000);
+      }
+      const namaPengepul = {};
+      for (const r of vr[3]?.values || []) {
+        if (r && r[0] && r[3]) namaPengepul[String(r[3]).trim()] = String(r[0]).trim();
+      }
+
+      const sesiAktif = timbangan.sesi.status === 'MENUNGGU' ? timbangan.sesi : null;
+      const diterima = [];
+      const duplikat = [];
+      const ditolak = [];
+      const barisBaru = [];
+      let hasilSesiAktif = null;
+
+      for (const rec of records) {
+        const idSesi = rapikanKode(rec?.id_sesi);
+        if (!idSesi || !idSesi.startsWith('W-')) {
+          ditolak.push({ id_sesi: rec?.id_sesi || '', alasan: 'id_sesi tidak valid' });
+          continue;
+        }
+        if (sesiTercatat.has(idSesi)) {
+          duplikat.push(idSesi);
+          continue;
+        }
+        const idSup = rapikanKode(rec?.id_supplier);
+        const namaSup = namaSupplier[idSup];
+        if (!namaSup) {
+          ditolak.push({ id_sesi: idSesi, alasan: 'ID supplier tidak dikenal' });
+          continue;
+        }
+        const berat = Number(safeFloat(rec?.berat_kg, -1).toFixed(2));
+        if (!(berat > 0 && berat <= BERAT_MAKS_KG)) {
+          ditolak.push({ id_sesi: idSesi, alasan: `berat harus di atas 0 dan maksimal ${BERAT_MAKS_KG} kg` });
+          continue;
+        }
+
+        let idPgl = rapikanKode(rec?.id_pengepul);
+        let namaPgl = namaPengepul[idPgl] || '';
+        if (sesiAktif && sesiAktif.id === idSesi) {
+          if (sesiAktif.id_supplier !== idSup) {
+            ditolak.push({ id_sesi: idSesi, alasan: 'ID supplier tidak sama dengan hasil scan' });
+            continue;
+          }
+          idPgl = sesiAktif.id_pengepul;
+          namaPgl = sesiAktif.nama_pengepul;
+          hasilSesiAktif = berat;
+        }
+
+        barisBaru.push([
+          waktuSetoran(rec?.waktu),
+          namaSup,
+          berat,
+          Math.round(berat * hargaPerKg),
+          'Pending',
+          berat,
+          idSup,
+          namaPgl,
+          idPgl,
+          `Timbangan ${timbangan.kode}`,
+          idSesi,
+        ]);
+        sesiTercatat.add(idSesi);
+        diterima.push(idSesi);
+      }
+
+      if (barisBaru.length > 0) {
+        await sheets.spreadsheets.values.append({
+          spreadsheetId,
+          range: 'Log_Setoran!A:K',
+          valueInputOption: 'RAW',
+          requestBody: { values: barisBaru },
+        });
+      }
+
+      if (hasilSesiAktif !== null) {
+        const s = sesiAktif;
+        await sheets.spreadsheets.values.update({
+          spreadsheetId,
+          range: rangeSesi(timbangan.baris),
+          valueInputOption: 'RAW',
+          requestBody: {
+            values: [[s.id, s.id_supplier, s.nama_supplier, s.id_pengepul, s.nama_pengepul, s.mulai, 'SELESAI', hasilSesiAktif.toFixed(2)]],
+          },
+        });
+      }
+
+      return res.json({ status: 'success', diterima, duplikat, ditolak });
+    }
+
+    // =================================================================
     // 5. WEBHOOK / ENDPOINT KHUSUS PERANGKAT IoT (ESP32)
     // =================================================================
     if (routePath === 'iot/esp32') {
@@ -275,6 +531,15 @@ export default async function handler(req, res) {
       return res.status(401).json({ status: 'error', message: 'Sesi telah berakhir. Silakan login kembali.' });
     }
 
+    // Setiap peran hanya boleh memanggil endpoint miliknya sendiri.
+    // Pengepul dan warga tidak pernah bisa memanggil endpoint admin
+    // (yang membuka ID Sheet atau mengubah angka).
+    const peranEndpoint = routePath.split('/')[0];
+    const peranWajib = { admin: 'admin', supplier: 'supplier', pengepul: 'pengepul' }[peranEndpoint];
+    if (peranWajib && session.role !== peranWajib) {
+      return res.status(403).json({ status: 'error', message: 'Akun ini tidak punya akses ke halaman tersebut.' });
+    }
+
     // Simpan ulang ke cache lokal/tmp agar login supplier selalu terhubung
     if (session.role === 'admin') {
       const db = loadCentralDb();
@@ -295,15 +560,18 @@ export default async function handler(req, res) {
     // =================================================================
     if (routePath === 'admin/init-data' && req.method === 'GET') {
       await ensureRequiredTabs(sheets, spreadsheetId);
+      await pastikanSkemaPengepul(sheets, spreadsheetId);
 
       const batchRes = await sheets.spreadsheets.values.batchGet({
         spreadsheetId,
         ranges: [
           'Pengaturan_Sistem!A2:B',
-          'Data_Supplier!A2:B',
-          'Log_Setoran!A2:F',
+          'Data_Supplier!A2:D',
+          'Log_Setoran!A2:K',
           'Log_Keuangan!A2:E',
           'IoT_Monitoring!A2:B14',
+          `${TAB_PENGEPUL}!A2:E`,
+          `${TAB_TIMBANGAN}!A2:L`,
         ],
         valueRenderOption: 'UNFORMATTED_VALUE',
       });
@@ -316,13 +584,29 @@ export default async function handler(req, res) {
         if (row[0] === 'Harga_Per_Kg') hargaPerKg = safeFloat(row[1], 1000);
       }
 
-      // 2. Daftar Anggota Supplier
-      const suppliers = (valueRanges[1]?.values || [])
+      // 2. Daftar Anggota Supplier (anggota lama otomatis diberi ID untuk kode QR)
+      const supplierRows = await isiIdSupplierKosong(sheets, spreadsheetId, valueRanges[1]?.values || []);
+      const suppliers = supplierRows
         .filter((r) => r && r[0])
         .map((r) => ({
           nama: String(r[0]).trim(),
           no_hp: r[1] ? String(r[1]).trim() : '-',
+          id: String(r[3] || '').trim(),
         }));
+
+      // 2b. Daftar Pengepul & Timbangan Portabel
+      const pengepul = (valueRanges[5]?.values || [])
+        .filter((r) => r && r[0])
+        .map((r) => ({
+          nama: String(r[0]).trim(),
+          no_hp: r[1] ? String(r[1]).trim() : '-',
+          id: String(r[3] || '').trim(),
+          aktif: String(r[4] || '').trim().toUpperCase() !== 'TIDAK',
+        }));
+      const timbangan = (valueRanges[6]?.values || [])
+        .map((r, i) => bacaBarisTimbangan(r, i))
+        .filter((t) => t.kode)
+        .map((t) => ({ kode: t.kode, nama: t.nama, aktif: t.aktif, sesi: t.sesi }));
 
       // 3. Log Setoran & Data Grafik (Harian, 1 Bulan, 1 Tahun)
       const now = new Date();
@@ -406,6 +690,9 @@ export default async function handler(req, res) {
           berat_layak_kg: Number(beratLayak.toFixed(2)),
           bagi_hasil_rp: Math.round(bagiHasil),
           status: statusStr,
+          id_supplier: String(row[6] || ''),
+          nama_pengepul: String(row[7] || ''),
+          sumber: String(row[9] || ''),
         });
       }
 
@@ -502,6 +789,8 @@ export default async function handler(req, res) {
         spreadsheet_id: spreadsheetId,
         harga_per_kg: hargaPerKg,
         suppliers,
+        pengepul,
+        timbangan,
         today_logs: allLogs.slice(0, 30),
         keuangan_logs: keuanganLogs.slice(0, 30),
         iot: iotMap,
@@ -569,14 +858,106 @@ export default async function handler(req, res) {
         return res.status(400).json({ status: 'error', message: 'Semua kolom wajib diisi.' });
       }
 
+      await pastikanSkemaPengepul(sheets, spreadsheetId);
+      const lama = await bacaDaftarSupplier(sheets, spreadsheetId);
+      const idBaru = buatKode('S', 6, new Set(lama.map((x) => x.id).filter(Boolean)));
+
       const hashed = hashPassword(String(password).trim());
       await sheets.spreadsheets.values.append({
         spreadsheetId,
-        range: 'Data_Supplier!A:C',
+        range: 'Data_Supplier!A:D',
         valueInputOption: 'RAW',
-        requestBody: { values: [[String(nama).trim(), String(no_hp).trim(), hashed]] },
+        requestBody: { values: [[String(nama).trim(), String(no_hp).trim(), hashed, idBaru]] },
       });
-      return res.json({ status: 'success', message: `Anggota ${nama} berhasil didaftarkan.` });
+      return res.json({
+        status: 'success',
+        message: `Anggota ${nama} berhasil didaftarkan dengan kode ${idBaru}.`,
+        id: idBaru,
+      });
+    }
+
+    // =================================================================
+    // 8b. TAMBAH PENGEPUL
+    // =================================================================
+    if (routePath === 'admin/pengepul' && req.method === 'POST') {
+      const { nama, no_hp, password } = req.body || {};
+      if (!nama || !no_hp || !password) {
+        return res.status(400).json({ status: 'error', message: 'Semua kolom wajib diisi.' });
+      }
+      await pastikanSkemaPengepul(sheets, spreadsheetId);
+      const lamaRes = await sheets.spreadsheets.values.get({
+        spreadsheetId,
+        range: `${TAB_PENGEPUL}!A2:E`,
+        valueRenderOption: 'UNFORMATTED_VALUE',
+      });
+      const lama = lamaRes.data.values || [];
+      const namaBersih = String(nama).trim();
+      if (lama.some((r) => String(r?.[0] || '').trim().toLowerCase() === namaBersih.toLowerCase())) {
+        return res.status(409).json({ status: 'error', message: 'Nama pengepul ini sudah terdaftar.' });
+      }
+      const idBaru = buatKode('P', 6, new Set(lama.map((r) => String(r?.[3] || '').trim()).filter(Boolean)));
+      await sheets.spreadsheets.values.append({
+        spreadsheetId,
+        range: `${TAB_PENGEPUL}!A:E`,
+        valueInputOption: 'RAW',
+        requestBody: {
+          values: [[namaBersih, String(no_hp).trim(), hashPassword(String(password).trim()), idBaru, 'YA']],
+        },
+      });
+      return res.json({ status: 'success', message: `Pengepul ${namaBersih} berhasil didaftarkan.`, id: idBaru });
+    }
+
+    // =================================================================
+    // 8c. DAFTARKAN TIMBANGAN PORTABEL / BUAT KUNCI BARU
+    // =================================================================
+    // Kunci hanya ditampilkan sekali. Membuat kunci baru membuat kunci lama
+    // langsung tidak berlaku.
+    if (
+      (routePath === 'admin/timbangan' || routePath === 'admin/timbangan/kunci-baru') &&
+      req.method === 'POST'
+    ) {
+      if (!session.refresh_token) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Sesi Google belum lengkap. Silakan keluar lalu masuk lagi sebagai Admin.',
+        });
+      }
+      await pastikanSkemaPengepul(sheets, spreadsheetId);
+      const daftar = await bacaDaftarTimbangan(sheets, spreadsheetId);
+      const versi = buatKode('V', 8);
+      let kode;
+      let nama;
+
+      if (routePath === 'admin/timbangan') {
+        nama = String(req.body?.nama || '').trim() || `Timbangan ${daftar.length + 1}`;
+        kode = buatKode('T', 6, new Set(daftar.map((t) => t.kode)));
+        await sheets.spreadsheets.values.append({
+          spreadsheetId,
+          range: `${TAB_TIMBANGAN}!A:D`,
+          valueInputOption: 'RAW',
+          requestBody: { values: [[kode, nama, versi, 'YA']] },
+        });
+      } else {
+        const t = daftar.find((x) => x.kode === rapikanKode(req.body?.kode));
+        if (!t) return res.status(404).json({ status: 'error', message: 'Timbangan tidak ditemukan.' });
+        kode = t.kode;
+        nama = t.nama;
+        await sheets.spreadsheets.values.update({
+          spreadsheetId,
+          range: `${TAB_TIMBANGAN}!C${t.baris}:D${t.baris}`,
+          valueInputOption: 'RAW',
+          requestBody: { values: [[versi, 'YA']] },
+        });
+      }
+
+      const kunci = buatKunciTimbangan({
+        admin_email: session.admin_email,
+        spreadsheet_id: spreadsheetId,
+        refresh_token: session.refresh_token,
+        kode,
+        versi,
+      });
+      return res.json({ status: 'success', message: `Kunci untuk ${nama} siap.`, kode, nama, kunci });
     }
 
     // =================================================================
@@ -687,17 +1068,157 @@ export default async function handler(req, res) {
     }
 
     // =================================================================
+    // 11b. HALAMAN PENGEPUL (HANYA BACA + MEMBUKA SESI TIMBANG)
+    // =================================================================
+    // Pengepul tidak pernah menerima ID Sheet, dan tidak ada endpoint pengepul
+    // yang menulis angka berat. Berat hanya datang dari timbangan.
+    if (routePath.startsWith('pengepul/')) {
+      const idSaya = String(session.pengepul_id || '').trim();
+      const namaSaya = String(session.pengepul_name || '').trim();
+      if (!idSaya) {
+        return res.status(400).json({ status: 'error', message: 'Akun pengepul belum punya ID. Hubungi Admin.' });
+      }
+
+      if (routePath === 'pengepul/data' && req.method === 'GET') {
+        const batch = await sheets.spreadsheets.values.batchGet({
+          spreadsheetId,
+          ranges: ['Log_Setoran!A2:K', `${TAB_TIMBANGAN}!A2:L`],
+          valueRenderOption: 'UNFORMATTED_VALUE',
+        });
+        const vr = batch.data.valueRanges || [];
+        const hariIni = waktuWIB().slice(0, 10);
+        const bulanIni = hariIni.slice(0, 7);
+        let totalHariIni = 0;
+        let jumlahHariIni = 0;
+        let totalBulanIni = 0;
+        const logs = [];
+        const rows = vr[0]?.values || [];
+        for (let i = rows.length - 1; i >= 0; i--) {
+          const r = rows[i];
+          if (!r || String(r[8] || '').trim() !== idSaya) continue;
+          const tgl = String(r[0] || '');
+          const berat = safeFloat(r[2], 0);
+          if (tgl.startsWith(hariIni)) {
+            totalHariIni += berat;
+            jumlahHariIni += 1;
+          }
+          if (tgl.startsWith(bulanIni)) totalBulanIni += berat;
+          if (logs.length < 50) {
+            logs.push({
+              tanggal: tgl,
+              nama_supplier: String(r[1] || '-'),
+              id_supplier: String(r[6] || ''),
+              berat_kg: Number(berat.toFixed(2)),
+              sumber: String(r[9] || ''),
+            });
+          }
+        }
+        const timbangan = (vr[1]?.values || [])
+          .map((r, i) => bacaBarisTimbangan(r, i))
+          .filter((t) => t.kode && t.aktif)
+          .map((t) => ({
+            kode: t.kode,
+            nama: t.nama,
+            dipakai_orang_lain: t.sesi.status === 'MENUNGGU' && t.sesi.id_pengepul !== idSaya,
+          }));
+
+        return res.json({
+          status: 'success',
+          pengepul_name: namaSaya,
+          pengepul_id: idSaya,
+          admin_name: session.admin_name,
+          total_hari_ini_kg: Number(totalHariIni.toFixed(2)),
+          jumlah_hari_ini: jumlahHariIni,
+          total_bulan_ini_kg: Number(totalBulanIni.toFixed(2)),
+          logs,
+          timbangan,
+        });
+      }
+
+      const kodeTimbangan = rapikanKode(req.body?.kode_timbangan || req.query.kode);
+      const daftar = await bacaDaftarTimbangan(sheets, spreadsheetId);
+      const t = daftar.find((x) => x.kode === kodeTimbangan && x.aktif);
+      if (!t) return res.status(404).json({ status: 'error', message: 'Timbangan tidak ditemukan.' });
+      const milikSaya = t.sesi.id_pengepul === idSaya;
+
+      if (routePath === 'pengepul/mulai' && req.method === 'POST') {
+        const idSup = rapikanKode(req.body?.id_supplier);
+        if (!idSup || !idSup.startsWith('S-')) {
+          return res.status(400).json({ status: 'error', message: 'Kode QR ini bukan kode anggota Sirkaloka.' });
+        }
+        const supplier = (await bacaDaftarSupplier(sheets, spreadsheetId)).find((x) => x.id === idSup);
+        if (!supplier) {
+          return res.status(404).json({ status: 'error', message: `Kode ${idSup} tidak terdaftar.` });
+        }
+        if (t.sesi.status === 'MENUNGGU' && !milikSaya) {
+          return res.status(409).json({
+            status: 'error',
+            message: `${t.nama} sedang dipakai ${t.sesi.nama_pengepul || 'pengepul lain'}. Tunggu sampai selesai.`,
+          });
+        }
+        const idSesi = buatKode('W', 8);
+        const mulai = waktuWIB();
+        await sheets.spreadsheets.values.update({
+          spreadsheetId,
+          range: rangeSesi(t.baris),
+          valueInputOption: 'RAW',
+          requestBody: { values: [[idSesi, idSup, supplier.nama, idSaya, namaSaya, mulai, 'MENUNGGU', '']] },
+        });
+        return res.json({
+          status: 'success',
+          message: `${supplier.nama} siap ditimbang di ${t.nama}.`,
+          sesi: { id: idSesi, id_supplier: idSup, nama_supplier: supplier.nama, mulai, status: 'MENUNGGU', hasil_kg: '' },
+        });
+      }
+
+      if (routePath === 'pengepul/sesi' && req.method === 'GET') {
+        if (!milikSaya || !t.sesi.id) return res.json({ status: 'success', sesi: null });
+        const s2 = t.sesi;
+        return res.json({
+          status: 'success',
+          sesi: {
+            id: s2.id,
+            id_supplier: s2.id_supplier,
+            nama_supplier: s2.nama_supplier,
+            mulai: s2.mulai,
+            status: s2.status,
+            hasil_kg: s2.hasil_kg,
+          },
+        });
+      }
+
+      if (routePath === 'pengepul/batal' && req.method === 'POST') {
+        if (!milikSaya || t.sesi.status !== 'MENUNGGU') {
+          return res.json({ status: 'success', message: 'Tidak ada sesi yang perlu dibatalkan.' });
+        }
+        const s2 = t.sesi;
+        await sheets.spreadsheets.values.update({
+          spreadsheetId,
+          range: rangeSesi(t.baris),
+          valueInputOption: 'RAW',
+          requestBody: {
+            values: [[s2.id, s2.id_supplier, s2.nama_supplier, s2.id_pengepul, s2.nama_pengepul, s2.mulai, 'BATAL', '']],
+          },
+        });
+        return res.json({ status: 'success', message: 'Sesi timbang dibatalkan.' });
+      }
+    }
+
+    // =================================================================
     // 12. ENDPOINT RIWAYAT SUPPLIER (SERVER-SIDE FILTERING)
     // =================================================================
     if (routePath === 'supplier/logs' && req.method === 'GET') {
       const supName = (session.supplier_name || '').trim().toLowerCase();
-      const logRes = await sheets.spreadsheets.values.get({
+      const logBatch = await sheets.spreadsheets.values.batchGet({
         spreadsheetId,
-        range: 'Log_Setoran!A2:F',
+        ranges: ['Log_Setoran!A2:F', 'Data_Supplier!A2:D'],
         valueRenderOption: 'UNFORMATTED_VALUE',
       });
-
-      const rows = logRes.data.values || [];
+      const rows = logBatch.data.valueRanges?.[0]?.values || [];
+      const barisSaya = (logBatch.data.valueRanges?.[1]?.values || []).find(
+        (r) => r && String(r[0] || '').trim().toLowerCase() === supName
+      );
+      const idSupplier = barisSaya ? String(barisSaya[3] || '').trim() : '';
       const logs = [];
       let totalBerat = 0;
       let totalBagiHasil = 0;
@@ -723,6 +1244,7 @@ export default async function handler(req, res) {
       return res.json({
         status: 'success',
         supplier_name: session.supplier_name,
+        id_supplier: idSupplier,
         admin_name: session.admin_name,
         total_berat_kg: Number(totalBerat.toFixed(2)),
         total_bagi_hasil_rp: Math.round(totalBagiHasil),
