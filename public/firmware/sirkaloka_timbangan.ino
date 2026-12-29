@@ -764,6 +764,7 @@ void bantuan() {
   Serial.println("  sinkron         ambil ulang daftar jari dari web");
   Serial.println("  <angka>         berat dalam kg saat diminta, contoh 3.25");
   Serial.println("  batal           batalkan timbang di alat");
+  Serial.println("  kosongkan-sensor  hapus SEMUA jari di sensor (mis. jari uji coba dari program lama)");
 }
 
 void prosesSerial(String baris) {
@@ -822,6 +823,13 @@ void prosesSerial(String baris) {
     if (!ada) Serial.println("Belum ada jari. Daftarkan dari web admin, menu Anggota.");
   } else if (kecil == "sinkron") {
     sinkronJari();
+  } else if (kecil == "kosongkan-sensor") {
+    if (adaSensorJari && finger.emptyDatabase() == FINGERPRINT_OK) {
+      memJari.clear();
+      Serial.println("Semua jari di sensor dihapus. Jari yang tercatat Terdaftar di web perlu didaftarkan ulang dari web.");
+    } else {
+      Serial.println("Gagal mengosongkan sensor.");
+    }
   } else if (kecil == "batal") {
     if (tahap != SIAP) batalkanDiAlat();
   } else {
