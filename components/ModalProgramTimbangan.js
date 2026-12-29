@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   NAMA_FILE_PROGRAM,
   buatProgram,
@@ -7,6 +7,7 @@ import {
   periksaWiFi,
   unduhFile,
 } from '../lib/programTimbangan';
+import { infoProgramJadi, kirimKonfig, pasangKeEsp32, pilihPort, webSerialTersedia } from '../lib/pasangEsp32';
 
 // Jendela setelah timbangan didaftarkan (atau saat admin menekan Unduh program):
 // isi nama dan password WiFi, lalu unduh program ESP32 dan panduannya.
@@ -20,6 +21,57 @@ export default function ModalProgramTimbangan({ info, onTutup, tampilkanPesan })
   const [sibuk, setSibuk] = useState(false);
 
   const server = typeof window !== 'undefined' ? window.location.origin : 'https://sirkaloka.vercel.app';
+
+  // Pasang langsung ke ESP32 lewat USB
+  const [programJadi, setProgramJadi] = useState(undefined); // undefined = memuat, null = belum ada
+  const [bisaUsb, setBisaUsb] = useState(false);
+  const [memasang, setMemasang] = useState(false);
+  const [progres, setProgres] = useState(0);
+  const [log, setLog] = useState([]);
+  const [selesaiPasang, setSelesaiPasang] = useState(false);
+
+  useEffect(() => {
+    setBisaUsb(webSerialTersedia());
+    infoProgramJadi().then(setProgramJadi).catch(() => setProgramJadi(null));
+  }, []);
+
+  const tambahLog = (t) => setLog((l) => [...l.slice(-5), t]);
+
+  const konfigUntukEsp = () => ({ ssid, pass: password, server, kunci: info.kunci, nama: info.nama });
+
+  const pasangUsb = async (hanyaPengaturan) => {
+    const salah = periksaWiFi(ssid, password);
+    if (salah) {
+      tampilkanPesan(salah, true);
+      return;
+    }
+    let port;
+    try {
+      port = await pilihPort();
+    } catch (err) {
+      return; // admin menutup pilihan port
+    }
+    setMemasang(true);
+    setSelesaiPasang(false);
+    setProgres(0);
+    setLog([]);
+    try {
+      if (hanyaPengaturan) {
+        tambahLog('Mengirim WiFi dan kunci timbangan ke ESP32...');
+        await kirimKonfig(port, konfigUntukEsp(), { onLog: tambahLog });
+      } else {
+        await pasangKeEsp32({ port, info: programJadi, konfig: konfigUntukEsp(), onLog: tambahLog, onProgres: setProgres });
+      }
+      setSelesaiPasang(true);
+      setSudahUnduh(true);
+      tampilkanPesan(`${info.nama} siap. LCD akan menampilkan nama timbangan setelah tersambung WiFi.`);
+    } catch (err) {
+      tambahLog(err.message || String(err));
+      tampilkanPesan(err.message || 'Gagal memasang program.', true);
+    } finally {
+      setMemasang(false);
+    }
+  };
 
   const unduhProgram = async (e) => {
     e.preventDefault();
@@ -127,6 +179,66 @@ export default function ModalProgramTimbangan({ info, onTutup, tampilkanPesan })
             PDF tidak berisi keduanya dan boleh dicetak.
           </p>
         </form>
+
+        <div className="border-t border-gray-100 pt-3 space-y-2">
+          <h4 className="text-sm font-extrabold text-slate-800">Pasang langsung ke ESP32 (USB)</h4>
+          {!bisaUsb ? (
+            <p className="text-[11px] text-gray-500">
+              Buka halaman ini di Chrome atau Edge di laptop atau komputer, lalu colok ESP32 dengan kabel USB data.
+              HP tidak bisa memasang program lewat USB.
+            </p>
+          ) : programJadi === undefined ? (
+            <p className="text-[11px] text-gray-500">Memeriksa program jadi...</p>
+          ) : programJadi === null ? (
+            <p className="text-[11px] text-gray-500">
+              Program jadi belum tersedia di web ini. Pakai tombol Unduh program di atas lalu unggah lewat Arduino IDE.
+            </p>
+          ) : (
+            <>
+              <p className="text-[11px] text-gray-500">
+                Colok ESP32 ke laptop, isi WiFi di atas, lalu tekan Pasang. Program versi {programJadi.versi} ditulis ke
+                ESP32, lalu WiFi dan kunci dikirim lewat kabel yang sama. Tidak perlu Arduino IDE. Kalau muncul
+                &quot;Connecting...&quot; terlalu lama, tahan tombol BOOT di ESP32.
+              </p>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <button
+                  type="button"
+                  disabled={memasang}
+                  onClick={() => pasangUsb(false)}
+                  className="flex-1 px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-900 disabled:opacity-60 text-white text-xs font-extrabold"
+                >
+                  {memasang ? 'Memasang...' : 'Pasang ke ESP32'}
+                </button>
+                <button
+                  type="button"
+                  disabled={memasang}
+                  onClick={() => pasangUsb(true)}
+                  className="flex-1 px-4 py-2.5 rounded-xl border border-gray-300 disabled:opacity-60 text-slate-700 text-xs font-bold"
+                >
+                  Kirim pengaturan saja
+                </button>
+              </div>
+              {(memasang || log.length > 0) && (
+                <div className="space-y-2">
+                  <div className="h-2 w-full bg-gray-100 rounded-full overflow-hidden">
+                    <div className="h-2 bg-emerald-600 transition-all" style={{ width: `${Math.round(progres * 100)}%` }} />
+                  </div>
+                  <pre className="text-[10px] bg-gray-50 rounded-xl p-2 whitespace-pre-wrap break-all max-h-28 overflow-y-auto">
+                    {log.join('\n')}
+                  </pre>
+                </div>
+              )}
+              {selesaiPasang && (
+                <p className="text-[11px] font-semibold text-emerald-700">
+                  Terpasang. Program berikutnya diperbarui otomatis lewat WiFi.
+                </p>
+              )}
+              <p className="text-[11px] text-gray-500">
+                Kirim pengaturan saja: untuk ESP32 yang sudah berisi program jadi, misalnya saat WiFi diganti.
+              </p>
+            </>
+          )}
+        </div>
 
         <div className="border-t border-gray-100 pt-3 space-y-2">
           <button

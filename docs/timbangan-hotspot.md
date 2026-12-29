@@ -116,11 +116,28 @@ dijawab `sudah_diproses: true`.
 Status di tab `Sidik_Jari_Pengepul` (satu baris per pengepul per timbangan):
 `MENUNGGU_DAFTAR`, `MENUNGGU_HAPUS`, `TERDAFTAR`, `GAGAL`, `DIHAPUS`, `DIBATALKAN`.
 
+## Pasang dari web (tanpa Arduino IDE) dan pembaruan lewat WiFi
+
+- GitHub Actions (`.github/workflows/firmware-timbangan.yml`) mengompilasi template program setiap kali
+  `public/firmware/sirkaloka_timbangan.ino` berubah, dengan WiFi dan kunci dikosongkan, partisi
+  `min_spiffs` (dua slot program 1,9 MB untuk OTA). Hasilnya disimpan ke `public/firmware/esp32/`:
+  `bootloader.bin` (0x1000), `partitions.bin` (0x8000), `boot_app0.bin` (0xE000), `app.bin` (0x10000),
+  dan `versi.json` (versi, ukuran, MD5, SHA-256).
+- Menu IoT, tombol **Pasang ke ESP32**: Chrome/Edge di laptop menulis keempat berkas itu lewat Web Serial
+  (`esptool-js`), lalu mengirim baris `KONFIG {"ssid","pass","server","kunci","nama"}` lewat port yang sama.
+  ESP32 menyimpannya di memori (namespace `konfig`), menjawab `KONFIG_OK`, lalu menyala ulang.
+  Area NVS tidak ditimpa, jadi kalibrasi dan daftar jari tetap ada.
+- **Kirim pengaturan saja**: hanya mengirim `KONFIG`, misalnya saat WiFi diganti.
+- Pembaruan lewat WiFi: ESP32 dengan program jadi membaca `/firmware/esp32/versi.json` saat menyala dan
+  tiap 6 jam (hanya saat tidak menimbang). Kalau `versi` berbeda dan `ota` true, `app.bin` diunduh dan
+  dipasang dengan pustaka `Update` (dicek ukuran dan MD5). Program dari kode sumber (`versi` diawali
+  `sumber-`) tidak diperbarui otomatis. Perintah Serial `perbarui` memaksa cek.
+
 ## Program ESP32 lengkap
 
 Template program ada di `public/firmware/sirkaloka_timbangan.ino`. Web admin mengisi token
 `@@WIFI_SSID@@`, `@@WIFI_PASS@@`, `@@SERVER@@`, `@@KUNCI_TIMBANGAN@@`, `@@NAMA_TIMBANGAN@@`, dan
-`@@KODE_TIMBANGAN@@` di browser, lalu mengunduhnya. Jangan menulis WiFi atau kunci asli ke file di repo.
+`@@KODE_TIMBANGAN@@` (serta `@@VERSI_FIRMWARE@@`) di browser, lalu mengunduhnya. Jangan menulis WiFi atau kunci asli ke file di repo.
 Isi panduan PDF ada di `lib/panduanTimbangan.js`.
 
 ## Kerangka program ESP32 (belum diuji di alat)
