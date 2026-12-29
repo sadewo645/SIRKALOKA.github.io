@@ -1,14 +1,14 @@
 {
-  "versi": "2026.12.29-1",
-  "dibuat": "2026-12-29T21:06:40+00:00",
+  "versi": "2026.12.29-2",
+  "dibuat": "2026-12-29T21:41:26+00:00",
   "chip": "ESP32",
   "ota": true,
   "app": {
     "path": "/firmware/esp32/app.bin",
     "alamat": 65536,
     "ukuran": 1163696,
-    "md5": "f28258e2f94e6b712af0d91eeb7c9508",
-    "sha256": "24555a94ea8d4476b8a03bbcd18c751f9d11acf8cd476b8fb244a7373abb6ddb"
+    "md5": "59b5d627abcf45193a4a57d65fd01590",
+    "sha256": "7274bfcc3af302c7711d8c79b11aaf982fef9688f2fb6f572d74336ac64abc6e"
   },
   "berkas": [
     {
@@ -36,8 +36,8 @@
       "path": "/firmware/esp32/app.bin",
       "alamat": 65536,
       "ukuran": 1163696,
-      "md5": "f28258e2f94e6b712af0d91eeb7c9508",
-      "sha256": "24555a94ea8d4476b8a03bbcd18c751f9d11acf8cd476b8fb244a7373abb6ddb"
+      "md5": "59b5d627abcf45193a4a57d65fd01590",
+      "sha256": "7274bfcc3af302c7711d8c79b11aaf982fef9688f2fb6f572d74336ac64abc6e"
     }
   ]
 }
