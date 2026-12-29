@@ -1,0 +1,95 @@
+# Mengompilasi program timbangan menjadi program jadi (.bin) untuk dipasang
+# langsung dari menu IoT web Sirkaloka (lewat USB) dan untuk pembaruan lewat WiFi.
+# Program jadi ini TIDAK berisi WiFi atau kunci: keduanya dikirim web ke ESP32
+# lewat USB setelah program terpasang, lalu disimpan di memori ESP32.
+name: Firmware timbangan
+
+on:
+  push:
+    paths:
+      - 'public/firmware/sirkaloka_timbangan.ino'
+      - '.github/workflows/firmware-timbangan.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: firmware-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: arduino/setup-arduino-cli@v2
+
+      - name: Pasang board ESP32 dan library
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.0.7
+          arduino-cli lib install "Adafruit Fingerprint Sensor Library" "ArduinoJson@7.2.1" "HX711" "LiquidCrystal I2C" "RTClib"
+
+      - name: Siapkan sketsa umum (tanpa WiFi dan kunci)
+        run: |
+          VERSI="$(date -u +%Y.%m.%d)-${GITHUB_RUN_NUMBER}"
+          echo "VERSI=$VERSI" >> "$GITHUB_ENV"
+          mkdir -p build/sirkaloka_timbangan
+          sed -e "s/@@VERSI_FIRMWARE@@/${VERSI}/g" -e 's/@@[A-Z_]*@@//g' \
+            public/firmware/sirkaloka_timbangan.ino > build/sirkaloka_timbangan/sirkaloka_timbangan.ino
+          grep -n 'VERSI_FIRMWARE = ' build/sirkaloka_timbangan/sirkaloka_timbangan.ino
+
+      - name: Kompilasi
+        run: |
+          arduino-cli compile --warnings default \
+            --fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs \
+            --output-dir out build/sirkaloka_timbangan
+          ls -la out
+
+      - name: Salin program jadi ke web
+        run: |
+          D=public/firmware/esp32
+          rm -rf "$D" && mkdir -p "$D"
+          cp out/sirkaloka_timbangan.ino.bin "$D/app.bin"
+          cp out/sirkaloka_timbangan.ino.bootloader.bin "$D/bootloader.bin"
+          cp out/sirkaloka_timbangan.ino.partitions.bin "$D/partitions.bin"
+          cp "$(find ~/.arduino15/packages/esp32/hardware/esp32 -name boot_app0.bin | head -1)" "$D/boot_app0.bin"
+          python3 - <<'PY'
+          import hashlib, json, os, datetime
+          d = 'public/firmware/esp32'
+          def info(nama, alamat):
+              b = open(os.path.join(d, nama), 'rb').read()
+              return {'path': f'/firmware/esp32/{nama}', 'alamat': alamat, 'ukuran': len(b),
+                      'md5': hashlib.md5(b).hexdigest(), 'sha256': hashlib.sha256(b).hexdigest()}
+          app = info('app.bin', 0x10000)
+          data = {
+              'versi': os.environ['VERSI'],
+              'dibuat': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
+              'chip': 'ESP32',
+              'ota': True,
+              'app': app,
+              'berkas': [info('bootloader.bin', 0x1000), info('partitions.bin', 0x8000),
+                         info('boot_app0.bin', 0xE000), app],
+          }
+          json.dump(data, open(os.path.join(d, 'versi.json'), 'w'), indent=2)
+          print(json.dumps(data, indent=2))
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-esp32-${{ env.VERSI }}
+          path: public/firmware/esp32
+
+      - name: Simpan ke cabang ini
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add public/firmware/esp32
+          if git diff --cached --quiet; then echo "Tidak ada perubahan"; exit 0; fi
+          git commit -m "Program jadi timbangan ${VERSI}"
+          git pull --rebase origin "${GITHUB_REF_NAME}"
+          git push origin "HEAD:${GITHUB_REF_NAME}"

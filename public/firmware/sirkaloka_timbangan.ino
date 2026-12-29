@@ -5,6 +5,12 @@
   File ini dibuat oleh web Sirkaloka dan sudah berisi nama WiFi, password WiFi,
   dan kunci timbangan. Jangan bagikan file ini ke orang lain.
 
+  Program yang sama juga dikompilasi otomatis menjadi program jadi (.bin) tanpa
+  WiFi dan kunci. Program jadi itu dipasang langsung dari menu IoT web Sirkaloka
+  lewat kabel USB, lalu web mengirim WiFi dan kunci lewat kabel yang sama
+  (perintah KONFIG). Pengaturan disimpan di memori ESP32, jadi tetap ada setelah
+  program diperbarui lewat WiFi.
+
   Alur menimbang:
   1. Pengepul membuka halaman Pengepul di web, lalu scan QR supplier.
   2. LCD menampilkan nama supplier dan meminta jari pengepul.
@@ -44,6 +50,7 @@
 #include <RTClib.h>
 #include <SD.h>
 #include <SPI.h>
+#include <Update.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <Wire.h>
@@ -54,6 +61,7 @@ const char* WIFI_PASS = "@@WIFI_PASS@@";
 const char* SERVER = "@@SERVER@@";
 const char* KUNCI_TIMBANGAN = "@@KUNCI_TIMBANGAN@@";
 const char* NAMA_TIMBANGAN = "@@NAMA_TIMBANGAN@@";
+const char* VERSI_FIRMWARE = "@@VERSI_FIRMWARE@@";  // "sumber-..." = dikompilasi sendiri
 
 // ================= Sesuaikan dengan alatmu =================
 // Faktor kalibrasi HX711. Cara paling mudah: taruh beban yang beratnya pasti,
@@ -62,7 +70,8 @@ const char* NAMA_TIMBANGAN = "@@NAMA_TIMBANGAN@@";
 float FAKTOR_KALIBRASI = 21000.0;
 
 // true kalau HX711 belum terpasang: berat diketik di Serial Monitor.
-const bool BERAT_DARI_SERIAL = false;
+// Bisa juga diubah tanpa kompilasi ulang lewat Serial: "mode-ketik ya" / "mode-ketik tidak".
+const bool BERAT_DARI_SERIAL_AWAL = false;
 
 const uint8_t ALAMAT_LCD = 0x27;  // ganti ke 0x3F kalau LCD kosong
 const int KEYAKINAN_MIN = 50;      // batas kecocokan sidik jari
@@ -83,6 +92,8 @@ const unsigned long JEDA_ANTREAN_MS = 60000;
 const unsigned long BATAS_JARI_MS = 30000;
 const float BERAT_MAKS_KG = 40.0;              // Maxmech MA-836: maksimal 40 kg
 
+const unsigned long JEDA_PEMBARUAN_MS = 6UL * 60 * 60 * 1000;  // cek program baru tiap 6 jam
+
 const char* FILE_ANTREAN = "/antrian.jsonl";
 const char* FILE_DITOLAK = "/ditolak.jsonl";
 
@@ -94,6 +105,11 @@ LiquidCrystal_I2C lcd(ALAMAT_LCD, 16, 2);
 RTC_DS3231 rtc;
 Preferences memJari;   // slot jari -> "P-xxxxxx|Nama"
 Preferences memAlat;   // faktor kalibrasi, laporan tertunda
+Preferences memKonfig; // WiFi, alamat web, kunci, nama timbangan
+
+// Pengaturan yang dipakai saat berjalan (dari memori ESP32).
+String cfgSsid, cfgPass, cfgServer, cfgKunci, cfgNama;
+bool beratDariSerial = BERAT_DARI_SERIAL_AWAL;
 
 bool adaSensorJari = false;
 bool adaSD = false;
@@ -121,6 +137,7 @@ Perintah perintah;
 void tampilSiap();
 
 unsigned long cekTerakhir = 0;
+unsigned long pembaruanTerakhir = 0;
 unsigned long antreanTerakhir = 0;
 unsigned long tampilBeratTerakhir = 0;
 unsigned long tombolTurun = 0;
@@ -198,13 +215,67 @@ void simpanSlot(int slot, const String& id, String nama) {
   memJari.putString(kunciSlot(slot).c_str(), id + "|" + nama);
 }
 
+// ================= Pengaturan (WiFi, kunci) =================
+bool terisi(const char* s) { return s && s[0] != 0 && !(s[0] == '@' && s[1] == '@'); }
+
+void muatKonfig() {
+  memKonfig.begin("konfig", false);
+  // Program dari unduhan kode sumber membawa pengaturannya sendiri: simpan ke
+  // memori, supaya tetap dipakai kalau program nanti diganti program jadi.
+  if (terisi(KUNCI_TIMBANGAN)) {
+    memKonfig.putString("ssid", terisi(WIFI_SSID) ? WIFI_SSID : "");
+    memKonfig.putString("pass", terisi(WIFI_PASS) ? WIFI_PASS : "");
+    memKonfig.putString("server", terisi(SERVER) ? SERVER : "");
+    memKonfig.putString("kunci", KUNCI_TIMBANGAN);
+    memKonfig.putString("nama", terisi(NAMA_TIMBANGAN) ? NAMA_TIMBANGAN : "Timbangan");
+  }
+  cfgSsid = memKonfig.getString("ssid", "");
+  cfgPass = memKonfig.getString("pass", "");
+  cfgServer = memKonfig.getString("server", "");
+  cfgKunci = memKonfig.getString("kunci", "");
+  cfgNama = memKonfig.getString("nama", "Timbangan");
+  beratDariSerial = memKonfig.getBool("ketik", BERAT_DARI_SERIAL_AWAL);
+}
+
+bool konfigLengkap() {
+  return cfgSsid.length() > 0 && cfgKunci.startsWith("SKT1.") && cfgServer.startsWith("https://");
+}
+
+// Dipanggil web lewat USB: KONFIG {"ssid":..,"pass":..,"server":..,"kunci":..,"nama":..}
+void terimaKonfig(const String& json) {
+  JsonDocument d;
+  if (deserializeJson(d, json)) {
+    Serial.println("KONFIG_GAGAL format");
+    return;
+  }
+  String ssid = d["ssid"] | "";
+  String pass = d["pass"] | "";
+  String server = d["server"] | "";
+  String kunci = d["kunci"] | "";
+  String nama = d["nama"] | "Timbangan";
+  if (ssid.length() == 0 || ssid.length() > 32 || pass.length() > 63 || !kunci.startsWith("SKT1.") ||
+      !server.startsWith("https://")) {
+    Serial.println("KONFIG_GAGAL isi");
+    return;
+  }
+  memKonfig.putString("ssid", ssid);
+  memKonfig.putString("pass", pass);
+  memKonfig.putString("server", server);
+  memKonfig.putString("kunci", kunci);
+  memKonfig.putString("nama", nama);
+  Serial.println("KONFIG_OK");
+  tampil("Pengaturan", "tersimpan");
+  delay(800);
+  ESP.restart();
+}
+
 // ================= WiFi dan web =================
 void sambungWiFi(bool tunggu) {
-  if (WiFi.status() == WL_CONNECTED) return;
+  if (WiFi.status() == WL_CONNECTED || !konfigLengkap()) return;
   Serial.print("Menyambung ke WiFi ");
-  Serial.println(WIFI_SSID);
+  Serial.println(cfgSsid);
   WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  WiFi.begin(cfgSsid.c_str(), cfgPass.c_str());
   if (!tunggu) return;
   for (int i = 0; i < 30 && WiFi.status() != WL_CONNECTED; i++) delay(500);
   if (WiFi.status() == WL_CONNECTED) {
@@ -222,8 +293,8 @@ int mintaWeb(const char* metode, const String& jalur, const String& body, String
   tls.setInsecure();  // prototipe; nanti bisa diganti sertifikat root
   HTTPClient http;
   http.setTimeout(15000);
-  if (!http.begin(tls, String(SERVER) + jalur)) return -2;
-  http.addHeader("X-Kunci-Timbangan", KUNCI_TIMBANGAN);
+  if (!http.begin(tls, cfgServer + jalur)) return -2;
+  http.addHeader("X-Kunci-Timbangan", cfgKunci);
   int kode;
   if (strcmp(metode, "POST") == 0) {
     http.addHeader("Content-Type", "application/json");
@@ -442,7 +513,7 @@ int cariJari() {
 
 // ================= Berat =================
 float bacaBerat(int kali = 3) {
-  if (BERAT_DARI_SERIAL) return 0;
+  if (beratDariSerial) return 0;
   if (!timbangan.wait_ready_timeout(500)) return NAN;
   return timbangan.get_units(kali);
 }
@@ -615,11 +686,75 @@ String kirimAntrean(const String& sesiDicari) {
   return hasil;
 }
 
+// ================= Pembaruan program lewat WiFi =================
+// Web menyimpan /firmware/esp32/versi.json. Kalau versinya berbeda, ESP32
+// mengunduh program jadi yang baru dan memasangnya sendiri. Pengaturan,
+// kalibrasi, dan daftar jari di memori ESP32 tidak terhapus.
+void cekPembaruan(bool paksa) {
+  pembaruanTerakhir = millis();
+  if (String(VERSI_FIRMWARE).startsWith("sumber") || !terisi(VERSI_FIRMWARE)) {
+    if (paksa) Serial.println("Program ini dikompilasi sendiri, jadi tidak diperbarui otomatis.");
+    return;
+  }
+  String isi;
+  int kode = mintaWeb("GET", "/firmware/esp32/versi.json", "", isi);
+  if (kode != 200) {
+    if (paksa) Serial.println("Info versi tidak bisa diambil (kode " + String(kode) + ").");
+    return;
+  }
+  JsonDocument d;
+  if (deserializeJson(d, isi)) return;
+  String versi = d["versi"] | "";
+  bool ota = d["ota"] | false;
+  String jalur = d["app"]["path"] | "";
+  int ukuran = d["app"]["ukuran"] | 0;
+  String md5 = d["app"]["md5"] | "";
+  if (versi.length() == 0 || versi == VERSI_FIRMWARE || (!ota && !paksa)) {
+    if (paksa) Serial.println("Program sudah versi terbaru (" + String(VERSI_FIRMWARE) + ").");
+    return;
+  }
+  if (!jalur.startsWith("/firmware/") || ukuran <= 0) return;
+
+  Serial.println("Memperbarui program " + String(VERSI_FIRMWARE) + " -> " + versi);
+  tampil("Memperbarui", "jangan matikan");
+  WiFiClientSecure tls;
+  tls.setInsecure();
+  HTTPClient http;
+  http.setTimeout(20000);
+  if (!http.begin(tls, cfgServer + jalur)) return;
+  int k = http.GET();
+  int panjang = http.getSize();
+  if (k != 200 || panjang != ukuran || !Update.begin(panjang)) {
+    Serial.println("Pembaruan dibatalkan (kode " + String(k) + ").");
+    http.end();
+    tampilSiap();
+    return;
+  }
+  if (md5.length() == 32) Update.setMD5(md5.c_str());
+  size_t tertulis = Update.writeStream(*http.getStreamPtr());
+  http.end();
+  if (tertulis == (size_t)panjang && Update.end() && Update.isFinished()) {
+    Serial.println("Pembaruan berhasil, menyalakan ulang.");
+    tampil("Pembaruan OK", versi);
+    delay(1000);
+    ESP.restart();
+  }
+  Update.abort();
+  Serial.println("Pembaruan gagal: " + String(Update.errorString()));
+  tampil("Pembaruan gagal", "program lama");
+  delay(1500);
+  tampilSiap();
+}
+
 // ================= Alur menimbang =================
 void tampilSiap() {
   tahap = SIAP;
   String baris2 = WiFi.status() == WL_CONNECTED ? "Scan QR di HP" : "WiFi terputus";
-  tampil(NAMA_TIMBANGAN, baris2);
+  if (!konfigLengkap()) {
+    tampil("Belum diatur", "Pasang dari web");
+    return;
+  }
+  tampil(cfgNama, baris2);
 }
 
 void cekWeb() {
@@ -673,7 +808,7 @@ void cekWeb() {
 void mulaiMenimbang() {
   tahap = MENIMBANG;
   bunyi(1);
-  if (BERAT_DARI_SERIAL) {
+  if (beratDariSerial) {
     tampil(supplierNama, "Ketik berat Ser.");
     Serial.println("Ketik berat dalam kg, contoh 3.25, lalu Enter.");
   } else {
@@ -726,7 +861,7 @@ void batalkanDiAlat() {
 }
 
 void tare() {
-  if (BERAT_DARI_SERIAL) return;
+  if (beratDariSerial) return;
   tampil("Nol-kan...", "papan kosong");
   if (timbangan.wait_ready_timeout(1000)) {
     timbangan.tare(15);
@@ -765,11 +900,28 @@ void bantuan() {
   Serial.println("  <angka>         berat dalam kg saat diminta, contoh 3.25");
   Serial.println("  batal           batalkan timbang di alat");
   Serial.println("  kosongkan-sensor  hapus SEMUA jari di sensor (mis. jari uji coba dari program lama)");
+  Serial.println("  mode-ketik ya|tidak  berat diketik di Serial (tanpa HX711) atau dari HX711");
+  Serial.println("  perbarui        cek dan pasang program terbaru dari web");
 }
 
 void prosesSerial(String baris) {
   baris.trim();
   if (baris.length() == 0) return;
+  if (baris.startsWith("KONFIG ")) {
+    terimaKonfig(baris.substring(7));
+    return;
+  }
+  if (baris == "KONFIG?") {
+    JsonDocument d;
+    d["versi"] = VERSI_FIRMWARE;
+    d["terisi"] = konfigLengkap();
+    d["nama"] = cfgNama;
+    d["ssid"] = cfgSsid;
+    String s;
+    serializeJson(d, s);
+    Serial.println("KONFIG_INFO " + s);
+    return;
+  }
   String kecil = baris;
   kecil.toLowerCase();
 
@@ -786,6 +938,10 @@ void prosesSerial(String baris) {
     Serial.println(adaSD ? "ada" : "tidak ada");
     Serial.print("RTC: ");
     Serial.println(adaRTC ? (rtcDisetel ? waktuSekarang() : String("ada, belum disetel")) : String("tidak ada"));
+    Serial.print("Versi program: ");
+    Serial.println(VERSI_FIRMWARE);
+    Serial.print("Mode berat: ");
+    Serial.println(beratDariSerial ? "diketik di Serial" : "HX711");
     Serial.print("Faktor kalibrasi: ");
     Serial.println(FAKTOR_KALIBRASI, 1);
     Serial.print("Sesi: ");
@@ -797,7 +953,7 @@ void prosesSerial(String baris) {
     angka.trim();
     angka.replace(",", ".");
     float kg = angka.toFloat();
-    if (kg <= 0 || BERAT_DARI_SERIAL) {
+    if (kg <= 0 || beratDariSerial) {
       Serial.println("Format: kalibrasi <kg>, misalnya kalibrasi 5. Lakukan tare dengan papan kosong dulu.");
       return;
     }
@@ -823,6 +979,13 @@ void prosesSerial(String baris) {
     if (!ada) Serial.println("Belum ada jari. Daftarkan dari web admin, menu Anggota.");
   } else if (kecil == "sinkron") {
     sinkronJari();
+  } else if (kecil == "mode-ketik ya" || kecil == "mode-ketik tidak") {
+    memKonfig.putBool("ketik", kecil.endsWith("ya"));
+    Serial.println("Mode berat disimpan. Menyalakan ulang...");
+    delay(500);
+    ESP.restart();
+  } else if (kecil == "perbarui") {
+    if (tahap == SIAP) cekPembaruan(true);
   } else if (kecil == "kosongkan-sensor") {
     if (adaSensorJari && finger.emptyDatabase() == FINGERPRINT_OK) {
       memJari.clear();
@@ -839,6 +1002,7 @@ void prosesSerial(String baris) {
 
 // ================= setup dan loop =================
 void setup() {
+  Serial.setRxBufferSize(1024);  // perintah KONFIG dari web cukup panjang
   Serial.begin(115200);
   delay(300);
   pinMode(PIN_TOMBOL, INPUT_PULLUP);
@@ -850,6 +1014,7 @@ void setup() {
   lcd.backlight();
   tampil("Sirkaloka", "Menyalakan...");
 
+  muatKonfig();
   memJari.begin("jari", false);
   memAlat.begin("alat", false);
   FAKTOR_KALIBRASI = memAlat.getFloat("faktor", FAKTOR_KALIBRASI);
@@ -868,7 +1033,7 @@ void setup() {
     delay(2000);
   }
 
-  if (!BERAT_DARI_SERIAL) {
+  if (!beratDariSerial) {
     timbangan.begin(PIN_HX_DT, PIN_HX_SCK);
     timbangan.set_scale(FAKTOR_KALIBRASI);
     if (timbangan.wait_ready_timeout(1000)) {
@@ -886,11 +1051,15 @@ void setup() {
   adaSD = SD.begin(PIN_SD_CS);
   Serial.println(adaSD ? "microSD terbaca." : "microSD tidak terbaca, data hanya disimpan sementara.");
 
+  if (!konfigLengkap()) {
+    Serial.println("Belum diatur. Pasang dari menu IoT web Sirkaloka, atau kirim perintah KONFIG.");
+  }
   sambungWiFi(true);
   if (WiFi.status() == WL_CONNECTED) {
     kirimLaporan();
     sinkronJari();
     kirimAntrean("");
+    cekPembaruan(false);
   }
   bantuan();
   tampilSiap();
@@ -900,6 +1069,10 @@ void loop() {
   if (Serial.available()) prosesSerial(Serial.readStringUntil('\n'));
 
   static unsigned long cobaWiFi = 0;
+  if (!konfigLengkap()) {
+    delay(20);
+    return;  // tunggu pengaturan dari web lewat USB
+  }
   if (WiFi.status() != WL_CONNECTED) {
     perluSinkron = true;
     if (millis() - cobaWiFi > 15000) {
@@ -923,6 +1096,10 @@ void loop() {
   if (WiFi.status() == WL_CONNECTED && tahap == SIAP && millis() - antreanTerakhir >= JEDA_ANTREAN_MS) {
     antreanTerakhir = millis();
     kirimAntrean("");
+  }
+  if (WiFi.status() == WL_CONNECTED && tahap == SIAP && !perintah.ada &&
+      millis() - pembaruanTerakhir >= JEDA_PEMBARUAN_MS) {
+    cekPembaruan(false);
   }
 
   int tombol = bacaTombol();
@@ -957,9 +1134,9 @@ void loop() {
   } else if (tahap == MENIMBANG) {
     if (tombol == 2) {
       batalkanDiAlat();
-    } else if (tombol == 1 && !BERAT_DARI_SERIAL) {
+    } else if (tombol == 1 && !beratDariSerial) {
       selesaiMenimbang(beratStabil());
-    } else if (!BERAT_DARI_SERIAL && millis() - tampilBeratTerakhir > 400) {
+    } else if (!beratDariSerial && millis() - tampilBeratTerakhir > 400) {
       tampilBeratTerakhir = millis();
       float b = bacaBerat(2);
       tampil(supplierNama, isnan(b) ? String("HX711 ?") : String(String(b, 2) + " kg  tekan"));
