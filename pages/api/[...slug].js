@@ -38,6 +38,13 @@ import {
   isiIdSupplierKosong,
   bacaBarisTimbangan,
   rangeSesi,
+  TAB_SIDIK_JARI,
+  STATUS_JARI,
+  SLOT_MAKS,
+  bacaBarisSidikJari,
+  barisSidikJariKeNilai,
+  rangeSidikJari,
+  perintahBerikutnya,
 } from '../../lib/pengepul';
 
 function parseDateFlexible(dateStr) {
@@ -87,19 +94,130 @@ async function bacaDaftarTimbangan(sheets, spreadsheetId) {
     .filter((t) => t.kode);
 }
 
+async function bacaDaftarSidikJari(sheets, spreadsheetId) {
+  const r = await sheets.spreadsheets.values.get({
+    spreadsheetId,
+    range: `${TAB_SIDIK_JARI}!A2:I`,
+    valueRenderOption: 'UNFORMATTED_VALUE',
+  });
+  return (r.data.values || [])
+    .map((row, i) => bacaBarisSidikJari(row, i))
+    .filter((j) => j.id_perintah && j.id_pengepul && j.kode_timbangan);
+}
+
+async function simpanBarisSidikJari(sheets, spreadsheetId, daftarJari) {
+  if (daftarJari.length === 0) return;
+  await sheets.spreadsheets.values.batchUpdate({
+    spreadsheetId,
+    requestBody: {
+      valueInputOption: 'RAW',
+      data: daftarJari.map((j) => ({ range: rangeSidikJari(j.baris), values: [barisSidikJariKeNilai(j)] })),
+    },
+  });
+}
+
+// Membuat (atau mengulang) perintah daftar sidik jari untuk satu pengepul
+// di beberapa timbangan. Baris yang sudah ada untuk pasangan pengepul dan
+// timbangan yang sama dipakai lagi, supaya daftar ulang memakai slot lama.
+async function mintaDaftarSidikJari(sheets, spreadsheetId, pengepul, daftarKode, { lewatiTerdaftar = false } = {}) {
+  const semua = await bacaDaftarSidikJari(sheets, spreadsheetId);
+  const sudahAda = new Set(semua.map((j) => j.id_perintah));
+  const sekarang = waktuWIB();
+  const diubah = [];
+  const baru = [];
+  const hasil = [];
+
+  for (const kode of daftarKode) {
+    const lama = semua.find((j) => j.id_pengepul === pengepul.id && j.kode_timbangan === kode);
+    const idPerintah = buatKode('F', 8, sudahAda);
+    sudahAda.add(idPerintah);
+    if (lama && lama.status === STATUS_JARI.MENUNGGU_DAFTAR) {
+      hasil.push({ kode, status: 'sudah_menunggu' });
+      continue;
+    }
+    if (lewatiTerdaftar && lama && (lama.status === STATUS_JARI.TERDAFTAR || lama.status === STATUS_JARI.MENUNGGU_HAPUS)) {
+      hasil.push({ kode, status: 'sudah_terdaftar' });
+      continue;
+    }
+    if (lama) {
+      const masihTerpasang = lama.status === STATUS_JARI.TERDAFTAR || lama.status === STATUS_JARI.MENUNGGU_HAPUS;
+      diubah.push({
+        ...lama,
+        id_perintah: idPerintah,
+        nama_pengepul: pengepul.nama,
+        slot: masihTerpasang ? lama.slot : 0,
+        status: STATUS_JARI.MENUNGGU_DAFTAR,
+        diminta: sekarang,
+        selesai: '',
+        pesan: masihTerpasang ? 'Daftar ulang' : '',
+      });
+    } else {
+      baru.push(
+        barisSidikJariKeNilai({
+          id_perintah: idPerintah,
+          id_pengepul: pengepul.id,
+          nama_pengepul: pengepul.nama,
+          kode_timbangan: kode,
+          slot: 0,
+          status: STATUS_JARI.MENUNGGU_DAFTAR,
+          diminta: sekarang,
+        })
+      );
+    }
+    hasil.push({ kode, status: 'menunggu', id_perintah: idPerintah });
+  }
+
+  await simpanBarisSidikJari(sheets, spreadsheetId, diubah);
+  if (baru.length > 0) {
+    await sheets.spreadsheets.values.append({
+      spreadsheetId,
+      range: `${TAB_SIDIK_JARI}!A:I`,
+      valueInputOption: 'RAW',
+      requestBody: { values: baru },
+    });
+  }
+  return hasil;
+}
+
+// Pilihan timbangan dari web admin: satu kode, 'SEMUA', atau kosong.
+function pilihTimbangan(daftarTimbangan, pilihan) {
+  const aktif = daftarTimbangan.filter((t) => t.aktif);
+  const p = String(pilihan || '').trim().toUpperCase();
+  if (!p || p === 'NANTI') return { kode: [] };
+  if (p === 'SEMUA') {
+    if (aktif.length === 0) return { error: 'Belum ada timbangan aktif. Daftarkan timbangan di menu IoT dulu.' };
+    return { kode: aktif.map((t) => t.kode) };
+  }
+  const t = aktif.find((x) => x.kode === rapikanKode(p));
+  if (!t) return { error: 'Timbangan tidak ditemukan atau tidak aktif.' };
+  return { kode: [t.kode] };
+}
+
 // Timbangan mengirim kuncinya di header X-Kunci-Timbangan.
 async function autentikasiTimbangan(req) {
   const kunci = req.headers['x-kunci-timbangan'] || req.body?.kunci;
   const info = bacaKunciTimbangan(kunci);
   if (!info) return { error: [401, 'Kunci timbangan tidak valid.'] };
   const { sheets, spreadsheetId } = await getSheetsClientForTenant(info);
-  const daftar = await bacaDaftarTimbangan(sheets, spreadsheetId);
+  await pastikanSkemaPengepul(sheets, spreadsheetId);
+  // Satu permintaan baca untuk data timbangan dan perintah sidik jari,
+  // supaya cek tiap 3 detik tetap hemat kuota Google Sheets.
+  const batch = await sheets.spreadsheets.values.batchGet({
+    spreadsheetId,
+    ranges: [`${TAB_TIMBANGAN}!A2:L`, `${TAB_SIDIK_JARI}!A2:I`],
+    valueRenderOption: 'UNFORMATTED_VALUE',
+  });
+  const vr = batch.data.valueRanges || [];
+  const daftar = (vr[0]?.values || []).map((row, i) => bacaBarisTimbangan(row, i)).filter((t) => t.kode);
   const timbangan = daftar.find((t) => t.kode === info.kode);
   if (!timbangan) return { error: [403, 'Timbangan tidak terdaftar.'] };
   if (!timbangan.aktif || timbangan.versi !== info.versi) {
     return { error: [403, 'Kunci timbangan sudah diganti atau timbangan dinonaktifkan.'] };
   }
-  return { info, sheets, spreadsheetId, timbangan };
+  const sidikJari = (vr[1]?.values || [])
+    .map((row, i) => bacaBarisSidikJari(row, i))
+    .filter((j) => j.id_perintah && j.kode_timbangan === timbangan.kode);
+  return { info, sheets, spreadsheetId, timbangan, sidikJari };
 }
 
 export default async function handler(req, res) {
@@ -303,6 +421,9 @@ export default async function handler(req, res) {
         status: 'success',
         waktu_server: waktuWIB(),
         kode_timbangan: auth.timbangan.kode,
+        nama_timbangan: auth.timbangan.nama,
+        // Perintah sidik jari dari web admin (daftar atau hapus), atau null.
+        perintah: perintahBerikutnya(auth.sidikJari, auth.timbangan.kode),
         sesi:
           s.status === 'MENUNGGU'
             ? {
@@ -428,6 +549,73 @@ export default async function handler(req, res) {
       }
 
       return res.json({ status: 'success', diterima, duplikat, ditolak });
+    }
+
+    // GET  /api/timbangan/sidik-jari -> daftar jari yang terdaftar di timbangan ini (untuk sinkron)
+    // POST /api/timbangan/sidik-jari -> hasil perintah daftar/hapus jari dari ESP32
+    if (routePath === 'timbangan/sidik-jari' && req.method === 'GET') {
+      const auth = await autentikasiTimbangan(req);
+      if (auth.error) return res.status(auth.error[0]).json({ status: 'error', message: auth.error[1] });
+      const jari = auth.sidikJari
+        .filter((j) => j.slot > 0 && (j.status === STATUS_JARI.TERDAFTAR || j.status === STATUS_JARI.MENUNGGU_HAPUS ||
+          (j.status === STATUS_JARI.MENUNGGU_DAFTAR && j.pesan === 'Daftar ulang')))
+        .map((j) => ({ slot: j.slot, id_pengepul: j.id_pengepul, nama_pengepul: j.nama_pengepul }));
+      return res.json({ status: 'success', kode_timbangan: auth.timbangan.kode, jari });
+    }
+
+    if (routePath === 'timbangan/sidik-jari' && req.method === 'POST') {
+      const auth = await autentikasiTimbangan(req);
+      if (auth.error) return res.status(auth.error[0]).json({ status: 'error', message: auth.error[1] });
+      const { sheets, spreadsheetId, timbangan, sidikJari } = auth;
+      const body = req.body || {};
+      const idPerintah = rapikanKode(body.id_perintah);
+      const j = sidikJari.find((x) => x.id_perintah === idPerintah);
+      if (!j) return res.status(404).json({ status: 'error', message: 'Perintah tidak ditemukan untuk timbangan ini.' });
+
+      const menunggu = j.status === STATUS_JARI.MENUNGGU_DAFTAR || j.status === STATUS_JARI.MENUNGGU_HAPUS;
+      if (!menunggu) {
+        // Kiriman ulang dari ESP32 (misalnya jawaban pertama tidak sampai).
+        return res.json({ status: 'success', sudah_diproses: true, status_jari: j.status, slot: j.slot });
+      }
+
+      const berhasil = body.berhasil === true || body.berhasil === 'true' || body.berhasil === 1;
+      const pesan = String(body.pesan || '').slice(0, 120);
+      const sekarang = waktuWIB();
+      const diubah = [];
+
+      if (j.status === STATUS_JARI.MENUNGGU_HAPUS) {
+        if (berhasil) {
+          diubah.push({ ...j, status: STATUS_JARI.DIHAPUS, selesai: sekarang, pesan: '' });
+        } else {
+          diubah.push({ ...j, status: STATUS_JARI.TERDAFTAR, selesai: sekarang, pesan: `Gagal menghapus: ${pesan || 'tanpa keterangan'}` });
+        }
+      } else if (berhasil) {
+        const slot = parseInt(body.slot, 10);
+        if (!(slot >= 1 && slot <= SLOT_MAKS)) {
+          return res.status(400).json({ status: 'error', message: `Slot harus 1 sampai ${SLOT_MAKS}.` });
+        }
+        diubah.push({ ...j, slot, status: STATUS_JARI.TERDAFTAR, selesai: sekarang, pesan: '' });
+        // Slot yang sama di timbangan ini tidak lagi milik pengepul lain.
+        for (const lain of sidikJari) {
+          if (lain.id_perintah !== j.id_perintah && lain.slot === slot &&
+            (lain.status === STATUS_JARI.TERDAFTAR || lain.status === STATUS_JARI.MENUNGGU_HAPUS)) {
+            diubah.push({ ...lain, status: STATUS_JARI.DIHAPUS, selesai: sekarang, pesan: `Slot ${slot} dipakai ${j.nama_pengepul}` });
+          }
+        }
+      } else {
+        const adaSlotLama = j.slot > 0 && j.pesan === 'Daftar ulang';
+        diubah.push({
+          ...j,
+          // Gagal daftar ulang: jari lama di sensor masih ada dan tetap dipakai.
+          status: adaSlotLama ? STATUS_JARI.TERDAFTAR : STATUS_JARI.GAGAL,
+          slot: adaSlotLama ? j.slot : 0,
+          selesai: sekarang,
+          pesan: `${adaSlotLama ? 'Daftar ulang gagal: ' : ''}${pesan || 'Gagal tanpa keterangan'}`,
+        });
+      }
+
+      await simpanBarisSidikJari(sheets, spreadsheetId, diubah);
+      return res.json({ status: 'success', status_jari: diubah[0].status, slot: diubah[0].slot, kode_timbangan: timbangan.kode });
     }
 
     // =================================================================
@@ -567,11 +755,16 @@ export default async function handler(req, res) {
           'IoT_Monitoring!A2:B14',
           `${TAB_PENGEPUL}!A2:E`,
           `${TAB_TIMBANGAN}!A2:L`,
+          `${TAB_SIDIK_JARI}!A2:I`,
         ],
         valueRenderOption: 'UNFORMATTED_VALUE',
       });
 
       const valueRanges = batchRes.data.valueRanges || [];
+      const sidikJari = (valueRanges[7]?.values || [])
+        .map((r, i) => bacaBarisSidikJari(r, i))
+        .filter((j) => j.id_perintah && j.id_pengepul && j.kode_timbangan)
+        .map(({ baris, ...j }) => j);
 
       // 1. Harga Per Kg
       let hargaPerKg = 1000;
@@ -786,6 +979,7 @@ export default async function handler(req, res) {
         suppliers,
         pengepul,
         timbangan,
+        sidik_jari: sidikJari,
         today_logs: allLogs.slice(0, 30),
         keuangan_logs: keuanganLogs.slice(0, 30),
         iot: iotMap,
@@ -890,6 +1084,11 @@ export default async function handler(req, res) {
       if (lama.some((r) => String(r?.[0] || '').trim().toLowerCase() === namaBersih.toLowerCase())) {
         return res.status(409).json({ status: 'error', message: 'Nama pengepul ini sudah terdaftar.' });
       }
+      // Pilihan timbangan untuk pendaftaran sidik jari (kosong = nanti saja).
+      const daftarTimbangan = await bacaDaftarTimbangan(sheets, spreadsheetId);
+      const pilihan = pilihTimbangan(daftarTimbangan, req.body?.sidik_jari);
+      if (pilihan.error) return res.status(400).json({ status: 'error', message: pilihan.error });
+
       const idBaru = buatKode('P', 6, new Set(lama.map((r) => String(r?.[3] || '').trim()).filter(Boolean)));
       await sheets.spreadsheets.values.append({
         spreadsheetId,
@@ -899,7 +1098,14 @@ export default async function handler(req, res) {
           values: [[namaBersih, String(no_hp).trim(), hashPassword(String(password).trim()), idBaru, 'YA']],
         },
       });
-      return res.json({ status: 'success', message: `Pengepul ${namaBersih} berhasil didaftarkan.`, id: idBaru });
+
+      let message = `Pengepul ${namaBersih} berhasil didaftarkan.`;
+      if (pilihan.kode.length > 0) {
+        await mintaDaftarSidikJari(sheets, spreadsheetId, { id: idBaru, nama: namaBersih }, pilihan.kode);
+        const nama = pilihan.kode.map((k) => daftarTimbangan.find((t) => t.kode === k)?.nama || k).join(', ');
+        message += ` Minta ${namaBersih} menempelkan jari di ${nama} saat LCD menampilkan "Tempelkan jari".`;
+      }
+      return res.json({ status: 'success', message, id: idBaru, sidik_jari: pilihan.kode });
     }
 
     // =================================================================
@@ -953,6 +1159,132 @@ export default async function handler(req, res) {
         versi,
       });
       return res.json({ status: 'success', message: `Kunci untuk ${nama} siap.`, kode, nama, kunci });
+    }
+
+    // =================================================================
+    // 8d. KUNCI UNTUK UNDUH ULANG PROGRAM (kunci lama tetap berlaku)
+    // =================================================================
+    // Dipakai saat admin mengunduh program lagi, misalnya karena WiFi diganti.
+    // Versi kunci tidak berubah, jadi ESP32 yang sudah terpasang tetap jalan.
+    if (routePath === 'admin/timbangan/program' && req.method === 'POST') {
+      if (!session.refresh_token) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Sesi Google belum lengkap. Silakan keluar lalu masuk lagi sebagai Admin.',
+        });
+      }
+      const daftar = await bacaDaftarTimbangan(sheets, spreadsheetId);
+      const t = daftar.find((x) => x.kode === rapikanKode(req.body?.kode));
+      if (!t) return res.status(404).json({ status: 'error', message: 'Timbangan tidak ditemukan.' });
+      if (!t.aktif || !t.versi) {
+        return res.status(400).json({ status: 'error', message: 'Timbangan nonaktif. Buat kunci baru dulu.' });
+      }
+      const kunci = buatKunciTimbangan({
+        admin_email: session.admin_email,
+        spreadsheet_id: spreadsheetId,
+        refresh_token: session.refresh_token,
+        kode: t.kode,
+        versi: t.versi,
+      });
+      return res.json({ status: 'success', kode: t.kode, nama: t.nama, kunci, kunci_lama_berlaku: true });
+    }
+
+    // =================================================================
+    // 8e. SIDIK JARI PENGEPUL (daftar, hapus, batal, status)
+    // =================================================================
+    if (routePath === 'admin/sidik-jari' && req.method === 'GET') {
+      await pastikanSkemaPengepul(sheets, spreadsheetId);
+      const jari = await bacaDaftarSidikJari(sheets, spreadsheetId);
+      return res.json({ status: 'success', sidik_jari: jari.map(({ baris, ...j }) => j) });
+    }
+
+    if (routePath === 'admin/sidik-jari' && req.method === 'POST') {
+      await pastikanSkemaPengepul(sheets, spreadsheetId);
+      const batch = await sheets.spreadsheets.values.batchGet({
+        spreadsheetId,
+        ranges: [`${TAB_PENGEPUL}!A2:E`, `${TAB_TIMBANGAN}!A2:L`],
+        valueRenderOption: 'UNFORMATTED_VALUE',
+      });
+      const vr = batch.data.valueRanges || [];
+      const idPgl = rapikanKode(req.body?.id_pengepul);
+      const barisPgl = (vr[0]?.values || []).find((r) => String(r?.[3] || '').trim() === idPgl);
+      if (!idPgl || !barisPgl) return res.status(404).json({ status: 'error', message: 'Pengepul tidak ditemukan.' });
+      if (String(barisPgl[4] || '').trim().toUpperCase() === 'TIDAK') {
+        return res.status(400).json({ status: 'error', message: 'Pengepul ini nonaktif.' });
+      }
+      const daftarTimbangan = (vr[1]?.values || []).map((r, i) => bacaBarisTimbangan(r, i)).filter((t) => t.kode);
+      const pilihan = pilihTimbangan(daftarTimbangan, req.body?.kode_timbangan);
+      if (pilihan.error) return res.status(400).json({ status: 'error', message: pilihan.error });
+      if (pilihan.kode.length === 0) return res.status(400).json({ status: 'error', message: 'Pilih timbangan dulu.' });
+
+      const nama = String(barisPgl[0]).trim();
+      const semuaTimbangan = String(req.body?.kode_timbangan || '').trim().toUpperCase() === 'SEMUA';
+      const hasil = await mintaDaftarSidikJari(sheets, spreadsheetId, { id: idPgl, nama }, pilihan.kode, {
+        lewatiTerdaftar: semuaTimbangan,
+      });
+      const namaT = (k) => daftarTimbangan.find((t) => t.kode === k)?.nama || k;
+      const menunggu = hasil.filter((h) => h.status === 'menunggu').map((h) => namaT(h.kode));
+      const sudah = hasil.filter((h) => h.status === 'sudah_menunggu').map((h) => namaT(h.kode));
+      const terdaftar = hasil.filter((h) => h.status === 'sudah_terdaftar').map((h) => namaT(h.kode));
+      const bagian = [];
+      if (menunggu.length) {
+        bagian.push(`Minta ${nama} menempelkan jari di ${menunggu.join(', ')} saat LCD menampilkan "Tempelkan jari".`);
+      }
+      if (sudah.length) bagian.push(`${sudah.join(', ')} sudah menunggu jari ${nama}.`);
+      if (terdaftar.length) bagian.push(`Di ${terdaftar.join(', ')} jari ${nama} sudah terdaftar.`);
+      const message = bagian.join(' ');
+      return res.json({ status: 'success', message, hasil });
+    }
+
+    if ((routePath === 'admin/sidik-jari/hapus' || routePath === 'admin/sidik-jari/batal') && req.method === 'POST') {
+      await pastikanSkemaPengepul(sheets, spreadsheetId);
+      const semua = await bacaDaftarSidikJari(sheets, spreadsheetId);
+      const sekarang = waktuWIB();
+      const diubah = [];
+
+      if (routePath === 'admin/sidik-jari/batal') {
+        const j = semua.find((x) => x.id_perintah === rapikanKode(req.body?.id_perintah));
+        if (!j) return res.status(404).json({ status: 'error', message: 'Perintah tidak ditemukan.' });
+        if (j.status === STATUS_JARI.MENUNGGU_DAFTAR) {
+          const adaSlotLama = j.slot > 0 && j.pesan === 'Daftar ulang';
+          diubah.push({
+            ...j,
+            status: adaSlotLama ? STATUS_JARI.TERDAFTAR : STATUS_JARI.DIBATALKAN,
+            selesai: sekarang,
+            pesan: adaSlotLama ? '' : 'Dibatalkan admin',
+          });
+        } else if (j.status === STATUS_JARI.MENUNGGU_HAPUS) {
+          diubah.push({ ...j, status: STATUS_JARI.TERDAFTAR, selesai: sekarang, pesan: '' });
+        } else {
+          return res.status(400).json({ status: 'error', message: 'Tidak ada perintah yang menunggu.' });
+        }
+        await simpanBarisSidikJari(sheets, spreadsheetId, diubah);
+        return res.json({ status: 'success', message: 'Perintah dibatalkan.' });
+      }
+
+      // Hapus sidik jari pengepul di satu timbangan atau di semua timbangan.
+      const idPgl = rapikanKode(req.body?.id_pengepul);
+      const target = String(req.body?.kode_timbangan || '').trim().toUpperCase();
+      const cocok = semua.filter(
+        (j) => j.id_pengepul === idPgl && (target === 'SEMUA' || j.kode_timbangan === rapikanKode(target))
+      );
+      for (const j of cocok) {
+        if (j.status === STATUS_JARI.TERDAFTAR && j.slot > 0) {
+          diubah.push({ ...j, status: STATUS_JARI.MENUNGGU_HAPUS, diminta: sekarang, selesai: '', pesan: '' });
+        } else if (j.status === STATUS_JARI.MENUNGGU_DAFTAR && j.slot > 0 && j.pesan === 'Daftar ulang') {
+          diubah.push({ ...j, status: STATUS_JARI.MENUNGGU_HAPUS, diminta: sekarang, selesai: '', pesan: '' });
+        } else if (j.status === STATUS_JARI.MENUNGGU_DAFTAR || j.status === STATUS_JARI.GAGAL) {
+          diubah.push({ ...j, status: STATUS_JARI.DIBATALKAN, selesai: sekarang, pesan: 'Dibatalkan admin' });
+        }
+      }
+      if (diubah.length === 0) {
+        return res.status(400).json({ status: 'error', message: 'Tidak ada sidik jari yang bisa dihapus.' });
+      }
+      await simpanBarisSidikJari(sheets, spreadsheetId, diubah);
+      return res.json({
+        status: 'success',
+        message: 'Sidik jari akan dihapus saat timbangan tersambung ke internet.',
+      });
     }
 
     // =================================================================

@@ -1,6 +1,8 @@
 import { useState, useEffect, useRef } from 'react';
 import Head from 'next/head';
 import KartuQR from '../components/KartuQR';
+import ModalProgramTimbangan from '../components/ModalProgramTimbangan';
+import ModalSidikJari, { LabelJari } from '../components/ModalSidikJari';
 
 export default function AdminDashboard() {
   const [activeTab, setActiveTab] = useState('dasbor'); // 'dasbor' | 'iot' | 'setoran' | 'anggota' | 'keuangan'
@@ -48,7 +50,9 @@ export default function AdminDashboard() {
   const [pglHp, setPglHp] = useState('');
   const [pglPassword, setPglPassword] = useState('');
   const [timbanganNama, setTimbanganNama] = useState('');
-  const [kunciBaru, setKunciBaru] = useState(null); // { kode, nama, kunci }
+  const [programInfo, setProgramInfo] = useState(null); // { kode, nama, kunci, baru }
+  const [pglSidikJari, setPglSidikJari] = useState(''); // '' = nanti, kode timbangan, atau 'SEMUA'
+  const [sidikJariPengepul, setSidikJariPengepul] = useState(null); // pengepul yang jendelanya terbuka
 
   const showToastMsg = (message, isError = false) => {
     setToast({ message, isError });
@@ -345,7 +349,7 @@ export default function AdminDashboard() {
     const res = await fetch('/api/admin/pengepul', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ nama: pglNama, no_hp: pglHp, password: pglPassword }),
+      body: JSON.stringify({ nama: pglNama, no_hp: pglHp, password: pglPassword, sidik_jari: pglSidikJari }),
     });
     const json = await res.json();
     if (res.ok) {
@@ -353,6 +357,7 @@ export default function AdminDashboard() {
       setPglNama('');
       setPglHp('');
       setPglPassword('');
+      setPglSidikJari('');
       fetchDashboard();
     } else {
       showToastMsg(json.message, true);
@@ -367,7 +372,7 @@ export default function AdminDashboard() {
     });
     const json = await res.json();
     if (res.ok) {
-      setKunciBaru({ kode: json.kode, nama: json.nama, kunci: json.kunci });
+      setProgramInfo({ kode: json.kode, nama: json.nama, kunci: json.kunci, baru: true });
       fetchDashboard();
     } else {
       showToastMsg(json.message, true);
@@ -385,14 +390,27 @@ export default function AdminDashboard() {
     await mintaKunciTimbangan('/api/admin/timbangan/kunci-baru', { kode: t.kode });
   };
 
-  const salinKunci = async () => {
-    try {
-      await navigator.clipboard.writeText(kunciBaru?.kunci || '');
-      showToastMsg('Kunci disalin.');
-    } catch (err) {
-      showToastMsg('Tidak bisa menyalin otomatis. Pilih teks kunci lalu salin manual.', true);
+  // Unduh ulang program untuk timbangan yang sudah ada. Kunci lama tetap berlaku.
+  const handleUnduhProgram = async (t) => {
+    const res = await fetch('/api/admin/timbangan/program', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kode: t.kode }),
+    });
+    const json = await res.json().catch(() => ({}));
+    if (res.ok) {
+      setProgramInfo({ kode: json.kode, nama: json.nama, kunci: json.kunci, baru: false });
+    } else {
+      showToastMsg(json.message || 'Gagal menyiapkan program.', true);
     }
   };
+
+  const timbanganAktif = (data?.timbangan || []).filter((t) => t.aktif !== false);
+
+  // Pilihan timbangan bawaan di form pengepul: kalau hanya ada satu, langsung itu.
+  useEffect(() => {
+    if (timbanganAktif.length === 1 && !pglSidikJari) setPglSidikJari(timbanganAktif[0].kode);
+  }, [timbanganAktif.length]);
 
   const handleSimpanKeuangan = async (e) => {
     e.preventDefault();
@@ -1256,7 +1274,8 @@ export default function AdminDashboard() {
                     <h3 className="text-base font-extrabold text-slate-900">Timbangan Portabel (Scan QR)</h3>
                     <p className="text-xs text-gray-500 mt-1">
                       Pengepul memindai QR warga di HP-nya, ESP32 di timbangan tersambung ke hotspot HP itu, lalu
-                      berat tercatat atas ID warga. Setiap timbangan butuh kunci yang ditanam di program ESP32.
+                      berat tercatat atas ID warga. Setelah mendaftarkan timbangan, isi WiFi lalu unduh program
+                      ESP32 (sudah berisi WiFi dan kunci) beserta panduannya.
                     </p>
                   </div>
                   <form onSubmit={handleTambahTimbangan} className="flex flex-col sm:flex-row gap-2">
@@ -1288,13 +1307,22 @@ export default function AdminDashboard() {
                               : 'Siap'}
                           </p>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => handleKunciBaru(t)}
-                          className="text-xs font-bold text-slate-700 border border-gray-300 px-3 py-1.5 rounded-xl hover:bg-gray-50"
-                        >
-                          Buat kunci baru
-                        </button>
+                        <div className="flex flex-col sm:flex-row gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleUnduhProgram(t)}
+                            className="text-xs font-bold text-emerald-800 border border-emerald-700 px-3 py-1.5 rounded-xl hover:bg-emerald-50"
+                          >
+                            Unduh program
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleKunciBaru(t)}
+                            className="text-xs font-bold text-slate-700 border border-gray-300 px-3 py-1.5 rounded-xl hover:bg-gray-50"
+                          >
+                            Buat kunci baru
+                          </button>
+                        </div>
                       </li>
                     ))}
                     {(data?.timbangan || []).length === 0 && (
@@ -1601,6 +1629,33 @@ export default function AdminDashboard() {
                         onChange={(e) => setPglPassword(e.target.value)}
                         className="w-full px-4 py-2.5 rounded-xl border border-gray-300 text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
                       />
+                      {timbanganAktif.length > 0 ? (
+                        <div className="space-y-1">
+                          <label className="block text-xs font-bold text-slate-700">Daftarkan sidik jari di</label>
+                          <select
+                            required={timbanganAktif.length > 1}
+                            value={pglSidikJari}
+                            onChange={(e) => setPglSidikJari(e.target.value)}
+                            className="w-full px-4 py-2.5 rounded-xl border border-gray-300 text-sm bg-white focus:ring-2 focus:ring-emerald-600 outline-none"
+                          >
+                            {timbanganAktif.length > 1 && <option value="" disabled>Pilih timbangan</option>}
+                            {timbanganAktif.map((t) => (
+                              <option key={t.kode} value={t.kode}>
+                                {t.nama}
+                              </option>
+                            ))}
+                            {timbanganAktif.length > 1 && <option value="SEMUA">Semua timbangan</option>}
+                            <option value="NANTI">Nanti saja</option>
+                          </select>
+                          <p className="text-[11px] text-gray-500">
+                            Setelah disimpan, LCD timbangan menampilkan &quot;Tempelkan jari&quot; untuk pengepul ini.
+                          </p>
+                        </div>
+                      ) : (
+                        <p className="text-[11px] text-gray-500">
+                          Sidik jari bisa didaftarkan setelah ada timbangan di menu IoT.
+                        </p>
+                      )}
                       <button
                         type="submit"
                         className="w-full bg-emerald-700 hover:bg-emerald-800 text-white font-bold py-3.5 rounded-2xl shadow transition text-sm"
@@ -1614,14 +1669,40 @@ export default function AdminDashboard() {
                     <h3 className="text-base font-bold text-slate-800 mb-4">Daftar Pengepul</h3>
                     <ul className="divide-y divide-gray-100 text-sm">
                       {(data?.pengepul || []).map((p, i) => (
-                        <li key={i} className="py-3.5 px-2 flex justify-between items-center">
-                          <div>
-                            <span className="block font-bold text-slate-800">{p.nama}</span>
-                            <span className="block text-[11px] font-semibold text-gray-400 tracking-wider">{p.id}</span>
+                        <li key={i} className="py-3.5 px-2 space-y-2">
+                          <div className="flex justify-between items-center gap-2">
+                            <div>
+                              <span className="block font-bold text-slate-800">{p.nama}</span>
+                              <span className="block text-[11px] font-semibold text-gray-400 tracking-wider">{p.id}</span>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="text-xs font-medium text-gray-500 bg-gray-100 px-2.5 py-1 rounded-lg">
+                                {p.aktif ? p.no_hp : 'Nonaktif'}
+                              </span>
+                              {p.aktif && p.id && (
+                                <button
+                                  type="button"
+                                  onClick={() => setSidikJariPengepul(p)}
+                                  className="text-xs font-bold text-emerald-800 border border-emerald-700 px-3 py-1 rounded-xl hover:bg-emerald-50"
+                                >
+                                  Sidik jari
+                                </button>
+                              )}
+                            </div>
                           </div>
-                          <span className="text-xs font-medium text-gray-500 bg-gray-100 px-2.5 py-1 rounded-lg">
-                            {p.aktif ? p.no_hp : 'Nonaktif'}
-                          </span>
+                          {timbanganAktif.length > 0 && (
+                            <div className="flex flex-wrap gap-1">
+                              {timbanganAktif.map((t) => (
+                                <LabelJari
+                                  key={t.kode}
+                                  nama={timbanganAktif.length > 1 ? t.nama : ''}
+                                  j={(data?.sidik_jari || []).find(
+                                    (j) => j.id_pengepul === p.id && j.kode_timbangan === t.kode
+                                  )}
+                                />
+                              ))}
+                            </div>
+                          )}
                         </li>
                       ))}
                       {(data?.pengepul || []).length === 0 && (
@@ -1931,39 +2012,25 @@ export default function AdminDashboard() {
           </div>
         )}
 
-        {kunciBaru && (
-          <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-            <div className="bg-white rounded-3xl p-6 w-full max-w-lg space-y-4">
-              <h3 className="text-base font-extrabold">Kunci {kunciBaru.nama}</h3>
-              <p className="text-xs text-gray-600">
-                Tempel kunci ini di program ESP32 (KUNCI_TIMBANGAN). Kunci hanya tampil sekali. Kalau hilang,
-                buat kunci baru, dan kunci lama langsung tidak berlaku. Jangan bagikan kunci ini ke pengepul.
-              </p>
-              <textarea
-                readOnly
-                value={kunciBaru.kunci}
-                rows={5}
-                className="w-full p-3 rounded-xl border border-gray-300 text-[11px] font-mono break-all"
-                onFocus={(e) => e.target.select()}
-              />
-              <div className="flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={salinKunci}
-                  className="px-4 py-2.5 rounded-xl border border-gray-300 text-xs font-bold text-slate-700"
-                >
-                  Salin
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setKunciBaru(null)}
-                  className="px-5 py-2.5 rounded-xl bg-emerald-700 text-white text-xs font-extrabold"
-                >
-                  Sudah saya simpan
-                </button>
-              </div>
-            </div>
-          </div>
+        {programInfo && (
+          <ModalProgramTimbangan
+            info={programInfo}
+            onTutup={() => setProgramInfo(null)}
+            tampilkanPesan={showToastMsg}
+          />
+        )}
+
+        {sidikJariPengepul && (
+          <ModalSidikJari
+            pengepul={sidikJariPengepul}
+            timbangan={data?.timbangan || []}
+            sidikJari={data?.sidik_jari || []}
+            onTutup={() => {
+              setSidikJariPengepul(null);
+              fetchDashboard();
+            }}
+            tampilkanPesan={showToastMsg}
+          />
         )}
 
         {/* ============================================================ */}

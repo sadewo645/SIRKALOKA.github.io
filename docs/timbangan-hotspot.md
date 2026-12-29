@@ -20,8 +20,14 @@ Server menolak kiriman ganda berdasarkan ID sesi, jadi aman dikirim ulang.
   diunduh atau dicetak. Warga juga melihat QR-nya sendiri di dasbor warga.
 - **Anggota → Daftarkan Pengepul:** nama, HP, password. Pengepul tidak bisa membuka Google Sheet,
   tidak menerima ID Sheet, dan tidak punya endpoint untuk mengubah angka.
-- **IoT → Timbangan Portabel:** daftarkan timbangan, lalu salin **kunci** yang muncul (hanya tampil sekali)
-  ke program ESP32. Tombol **Buat kunci baru** langsung mencabut kunci lama.
+- **IoT → Timbangan Portabel:** daftarkan timbangan, isi nama dan password WiFi, lalu tekan
+  **Unduh program (.ino)** dan **Unduh panduan (PDF)**. Program sudah berisi WiFi, kunci timbangan, dan
+  alamat web. File disusun di browser admin, jadi password WiFi tidak dikirim ke server.
+  Tombol **Unduh program** di daftar timbangan membuat file lagi (misalnya karena WiFi diganti) tanpa
+  mencabut kunci lama. Tombol **Buat kunci baru** langsung mencabut kunci lama.
+- **Anggota → Daftarkan Pengepul:** pilih timbangan tempat sidik jari pengepul didaftarkan
+  (satu timbangan, semua timbangan, atau nanti saja). Tombol **Sidik jari** di daftar pengepul
+  membuka status per timbangan: daftarkan, daftar ulang, hapus, atau batalkan.
 
 ## Wi-Fi di ESP32
 
@@ -80,6 +86,42 @@ dengan hasil scan) dan sebaiknya dipindah ke file terpisah untuk dicek admin.
 
 `waktu` boleh kosong. Kalau terlalu jauh dari waktu server (lebih dari 10 menit di depan
 atau lebih dari 60 hari ke belakang), server memakai waktu server.
+
+### Perintah sidik jari dari web admin
+
+`GET /api/timbangan/sesi` juga membawa `perintah` (atau `null`):
+
+```json
+"perintah": { "id_perintah": "F-7K2M9QXA", "jenis": "DAFTAR", "id_pengepul": "P-CHDRQW",
+              "nama_pengepul": "Pak Budi", "slot": 0 }
+```
+
+- `jenis` `DAFTAR`: tampilkan "Tempelkan jari" di LCD lalu daftarkan jari. `slot` 0 berarti ESP32 memilih
+  slot kosong sendiri; slot di atas 0 berarti daftar ulang di slot itu.
+- `jenis` `HAPUS`: hapus jari di `slot`.
+- Perintah hanya dijalankan saat tidak ada sesi timbang. Sesi timbang selalu didahulukan.
+
+Hasilnya dikirim ke `POST /api/timbangan/sidik-jari`:
+
+```json
+{ "id_perintah": "F-7K2M9QXA", "berhasil": true, "slot": 3, "pesan": "" }
+```
+
+Jawaban 404 berarti perintah sudah dibatalkan admin. Kiriman ulang untuk perintah yang sudah diproses
+dijawab `sudah_diproses: true`.
+
+`GET /api/timbangan/sidik-jari` memberi daftar jari yang terdaftar di timbangan itu
+(`[{ slot, id_pengepul, nama_pengepul }]`) untuk disimpan ESP32 saat menyala.
+
+Status di tab `Sidik_Jari_Pengepul` (satu baris per pengepul per timbangan):
+`MENUNGGU_DAFTAR`, `MENUNGGU_HAPUS`, `TERDAFTAR`, `GAGAL`, `DIHAPUS`, `DIBATALKAN`.
+
+## Program ESP32 lengkap
+
+Template program ada di `public/firmware/sirkaloka_timbangan.ino`. Web admin mengisi token
+`@@WIFI_SSID@@`, `@@WIFI_PASS@@`, `@@SERVER@@`, `@@KUNCI_TIMBANGAN@@`, `@@NAMA_TIMBANGAN@@`, dan
+`@@KODE_TIMBANGAN@@` di browser, lalu mengunduhnya. Jangan menulis WiFi atau kunci asli ke file di repo.
+Isi panduan PDF ada di `lib/panduanTimbangan.js`.
 
 ## Kerangka program ESP32 (belum diuji di alat)
 
