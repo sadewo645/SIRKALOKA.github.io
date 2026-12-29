@@ -1,0 +1,43 @@
+{
+  "versi": "2026.12.29-1",
+  "dibuat": "2026-12-29T21:06:40+00:00",
+  "chip": "ESP32",
+  "ota": true,
+  "app": {
+    "path": "/firmware/esp32/app.bin",
+    "alamat": 65536,
+    "ukuran": 1163696,
+    "md5": "f28258e2f94e6b712af0d91eeb7c9508",
+    "sha256": "24555a94ea8d4476b8a03bbcd18c751f9d11acf8cd476b8fb244a7373abb6ddb"
+  },
+  "berkas": [
+    {
+      "path": "/firmware/esp32/bootloader.bin",
+      "alamat": 4096,
+      "ukuran": 24896,
+      "md5": "a7593ad015cc4f8d59c0484485f2d763",
+      "sha256": "b22f373e6194a62505034bbcd2828ab5eaa0fba62f3e4198fb7ae677c1d2f6f7"
+    },
+    {
+      "path": "/firmware/esp32/partitions.bin",
+      "alamat": 32768,
+      "ukuran": 3072,
+      "md5": "2ddc2d5f85b2c5288013adbe45d9cb7b",
+      "sha256": "0a8b5720e7b77ff11f1462458c3a509dee79224e5279898f26d6a2e3ae0517b7"
+    },
+    {
+      "path": "/firmware/esp32/boot_app0.bin",
+      "alamat": 57344,
+      "ukuran": 8192,
+      "md5": "e6327541e2dc394ca2c3b3280ac0f39f",
+      "sha256": "f94c5d786a7a8fab06ac5d10e33bf37711a6697636dc037559ea19cc410a17f0"
+    },
+    {
+      "path": "/firmware/esp32/app.bin",
+      "alamat": 65536,
+      "ukuran": 1163696,
+      "md5": "f28258e2f94e6b712af0d91eeb7c9508",
+      "sha256": "24555a94ea8d4476b8a03bbcd18c751f9d11acf8cd476b8fb244a7373abb6ddb"
+    }
+  ]
+}
